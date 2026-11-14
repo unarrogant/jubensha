@@ -15,6 +15,14 @@ class FakeRepository:
         self.save_count += 1
         return self.room
 
+    def mutate(self, room_id, mutate):
+        room = self.get(room_id)
+        if room is None:
+            return None
+        result = mutate(room)
+        self.save_count += 1
+        return room, result
+
 
 class FakeBundleLoader:
     def load(self, script_id, version):

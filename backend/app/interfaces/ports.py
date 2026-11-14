@@ -17,6 +17,19 @@ class RoomRepositoryPort(Protocol):
 
     def save(self, room_id: str) -> dict[str, Any] | None: ...
 
+    def mutate(
+        self,
+        room_id: str,
+        mutate: Callable[[dict[str, Any]], Any],
+    ) -> tuple[dict[str, Any], Any] | None:
+        """Atomically apply a read-modify-write to the room snapshot.
+
+        The callback owns the invariant check and is re-run when a competing
+        writer commits first. It returns the command result, or raises to
+        reject the command without writing anything.
+        """
+        ...
+
     def record_event(
         self,
         room_id: str,

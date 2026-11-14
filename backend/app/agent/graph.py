@@ -482,6 +482,17 @@ def build_dm_graph(checkpointer=None, tools=None):
                     "你的思路已经触及过这条线索，但眼下没有新的发现。"
                     "可以结合手中的证据，从另一个角度继续梳理。"
                 )
+            elif tool_result.get("status") == "incomplete":
+                response_content = (
+                    "你的推理已经触及部分关键点，但目前还不够完整。"
+                    "请把相关人物、关键行为以及造成的结果联系起来，"
+                    "并说明你是根据哪些已经获得的线索作出判断。"
+                )
+            elif tool_result.get("status") == "not_found":
+                response_content = (
+                    "这条推理暂时没有形成清晰的线索关联。"
+                    "请回到已经获得的证据，重新梳理人物、时间线和行动之间的关系。"
+                )
             else:
                 response_content = tool_result.get("content") or "主持人暂时没有更多可以补充的信息。"
 

@@ -1,9 +1,12 @@
+from collections.abc import Callable
 from datetime import datetime, timezone
+from typing import Any
 from uuid import uuid4
 
 from app.infrastructure.scripts.loader import ScriptLoader
 from app.config import get_storage_config
 from app.interfaces.ports import RoomRepositoryPort
+from app.infrastructure.observability import timed
 from app.infrastructure.storage.mysql import MysqlRoomStore
 from app.infrastructure.storage.redis import RedisRoomStore
 
@@ -19,18 +22,54 @@ class RoomRepository(RoomRepositoryPort):
         self._mysql_store = MysqlRoomStore(storage["mysql_url"])
 
         # Redis 是实时首选；Redis 中没有的房间从 MySQL 恢复到 Redis。
-        for room in self._mysql_store.list_all():
-            if not self._redis_store.get(room["id"]):
-                self._redis_store.save(room)
+        # 只按主键差异取回缺失的快照，避免每次启动都全表读取 JSON payload。
+        redis_room_ids = {room.get("id") for room in self._redis_store.list_all()}
+        missing_room_ids = [
+            room_id
+            for room_id in self._mysql_store.list_room_ids()
+            if room_id not in redis_room_ids
+        ]
+        for room in self._mysql_store.get_many(missing_room_ids):
+            self._redis_store.save(room)
 
     def save(self, room_id: str) -> dict | None:
         room = self._rooms.get(room_id)
         if room is None:
             return None
 
-        self._redis_store.save(room)
-        self._mysql_store.save(room)
+        with timed("storage", "redis.save"):
+            self._redis_store.save(room)
+        # The durable write is on the request path today; the histogram below
+        # is what a later queue-backed write will be measured against.
+        with timed("storage", "mysql.save"):
+            self._mysql_store.save(room)
         return room
+
+    def mutate(
+        self,
+        room_id: str,
+        mutate: Callable[[dict], Any],
+    ) -> tuple[dict, Any] | None:
+        """Run a read-modify-write against the authoritative room snapshot.
+
+        Every invariant that two clients could race on (free seat, unclaimed
+        character, unreleased clue, uncast vote) must be checked inside
+        ``mutate``: it receives the snapshot Redis will commit, and it is
+        re-run whenever another writer commits first.
+        """
+        if self.get(room_id) is None:
+            return None
+
+        with timed("storage", "redis.cas"):
+            updated = self._redis_store.update(room_id, mutate)
+        if updated is None:
+            return None
+
+        room, result = updated
+        self._rooms[room_id] = room
+        with timed("storage", "mysql.save"):
+            self._mysql_store.save(room)
+        return room, result
 
     def record_event(
         self,
@@ -48,28 +87,27 @@ class RoomRepository(RoomRepositoryPort):
         Redis keeps the hot copy and MySQL keeps the durable copy through the
         existing hybrid repository, so admin exports survive process restarts.
         """
-        room = self.get(room_id)
-        if room is None:
-            return None
+        def append(room: dict) -> dict:
+            history = room.setdefault("event_history", [])
+            event = {
+                "id": uuid4().hex,
+                "sequence": len(history) + 1,
+                "event_type": event_type,
+                "room_id": room_id,
+                "script_id": room.get("script_id"),
+                "script_version": room.get("script_version"),
+                "stage_id": room.get("game", {}).get("stage_id"),
+                "actor_player_id": actor_player_id,
+                "target_player_id": target_player_id,
+                "visibility": visibility,
+                "payload": payload or {},
+                "created_at": datetime.now(timezone.utc).isoformat(),
+            }
+            history.append(event)
+            return event
 
-        history = room.setdefault("event_history", [])
-        event = {
-            "id": uuid4().hex,
-            "sequence": len(history) + 1,
-            "event_type": event_type,
-            "room_id": room_id,
-            "script_id": room.get("script_id"),
-            "script_version": room.get("script_version"),
-            "stage_id": room.get("game", {}).get("stage_id"),
-            "actor_player_id": actor_player_id,
-            "target_player_id": target_player_id,
-            "visibility": visibility,
-            "payload": payload or {},
-            "created_at": datetime.now(timezone.utc).isoformat(),
-        }
-        history.append(event)
-        self.save(room_id)
-        return event
+        updated = self.mutate(room_id, append)
+        return None if updated is None else updated[1]
 
 
     def create(
@@ -120,27 +158,25 @@ class RoomRepository(RoomRepositoryPort):
         return None
 
     def join(self,room_id:str,name:str)->dict|None:
-        room=self.get(room_id)
+        def take_seat(room: dict) -> dict:
+            if room["status"]!="waiting":
+                raise ValueError("当前房间不能加入")
+            if room["player_count"]>=room["required_players"]:
+                raise ValueError("房间人数已满")
+            player={
+                "id":uuid4().hex[:8].upper(),
+                "name":name,
+                "is_host":False,
+                "character_id":None,
+                "clue_ids":[],
+            }
 
-        if room is None:
-            return None
-        if room["status"]!="waiting":
-            raise ValueError("当前房间不能加入")
-        if room["player_count"]>=room["required_players"]:
-            raise ValueError("房间人数已满")
-        player={
-            "id":uuid4().hex[:8].upper(),
-            "name":name,
-            "is_host":False,
-            "character_id":None,
-            "clue_ids":[],
-        }
+            room["players"].append(player)
+            room["player_count"]+=1
+            return player
 
-        room["players"].append(player)
-        room["player_count"]+=1
-        self.save(room_id)
-
-        return player
+        updated = self.mutate(room_id, take_seat)
+        return None if updated is None else updated[1]
 
     def list_players(self,room_id:str)->list[dict]|None:
         room=self.get(room_id)
@@ -156,36 +192,40 @@ class RoomRepository(RoomRepositoryPort):
             player_id:str,
             character_id:str,
     )->dict|None:
-        room=self.get(room_id)
+        def claim_character(room: dict) -> dict | None:
+            player = next(
+                (item for item in room["players"] if item["id"] == player_id),
+                None,
+            )
+            if player is None:
+                return None
+            if any(
+                item["id"] != player_id
+                and item.get("character_id") == character_id
+                for item in room["players"]
+            ):
+                raise ValueError("该角色已被其他玩家占用")
 
-        if room is None:
-            return None
+            player["character_id"] = character_id
+            return player
 
-        for player in room["players"]:
-            if player["id"]==player_id:
-                player["character_id"]=character_id
-                self.save(room_id)
-                return player
+        updated = self.mutate(room_id, claim_character)
+        return None if updated is None else updated[1]
 
-        return None
-    
     def start(self,room_id:str)->dict|None:
-        room=self.get(room_id)
+        def activate(room: dict) -> dict:
+            if room["status"]!="waiting":
+                raise ValueError("当前房间不是等待状态")
 
-        if room is None:
-            return None
+            if room["player_count"]!=room["required_players"]:
+                raise ValueError(f"需要正好{room['required_players']}名玩家才能开始")
 
-        if room["status"]!="waiting":
-            raise ValueError("当前房间不是等待状态")
+            room["status"]="playing"
+            room["dm_status"]="running"
+            return room
 
-        if room["player_count"]!=room["required_players"]:
-            raise ValueError(f"需要正好{room['required_players']}名玩家才能开始")
-
-        room["status"]="playing"
-        room["dm_status"]="running"
-        self.save(room_id)
-
-        return room
+        updated = self.mutate(room_id, activate)
+        return None if updated is None else updated[0]
 
     def list_waiting(self)->list[dict]:
         rooms = [
@@ -201,12 +241,21 @@ class RoomRepository(RoomRepositoryPort):
         )
 
     def _list_rooms(self) -> list[dict]:
-        rooms = self._redis_store.list_all()
+        with timed("storage", "redis.list_all"):
+            rooms = self._redis_store.list_all()
         redis_room_ids = {room.get("id") for room in rooms}
-        for room in self._mysql_store.list_all():
-            if room.get("id") not in redis_room_ids:
-                self._redis_store.save(room)
-                rooms.append(room)
+        with timed("storage", "mysql.list_room_ids"):
+            mysql_room_ids = self._mysql_store.list_room_ids()
+        missing_room_ids = [
+            room_id
+            for room_id in mysql_room_ids
+            if room_id not in redis_room_ids
+        ]
+        with timed("storage", "mysql.get_many"):
+            missing_rooms = self._mysql_store.get_many(missing_room_ids)
+        for room in missing_rooms:
+            self._redis_store.save(room)
+            rooms.append(room)
         self._rooms.update({room["id"]: room for room in rooms})
         return rooms
 

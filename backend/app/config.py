@@ -42,3 +42,24 @@ def get_storage_config() -> dict[str, str]:
         "redis_url": os.getenv("REDIS_URL", "redis://localhost:6379/0").strip(),
         "mysql_url": os.getenv("MYSQL_URL", "").strip(),
     }
+
+
+def _int(name: str, default: int) -> int:
+    try:
+        return int(os.getenv(name, "").strip() or default)
+    except ValueError:
+        return default
+
+
+def get_rate_limit_config() -> dict[str, object]:
+    """Per-client token buckets shared by all workers through Redis."""
+    return {
+        "enabled": os.getenv("RATE_LIMIT_ENABLED", "1").strip() != "0",
+        "read_per_sec": _int("RATE_LIMIT_READ_RATE", 40),
+        "read_burst": _int("RATE_LIMIT_READ_BURST", 120),
+        "write_per_sec": _int("RATE_LIMIT_WRITE_RATE", 12),
+        "write_burst": _int("RATE_LIMIT_WRITE_BURST", 40),
+        # Set only when a reverse proxy terminates TLS in front of uvicorn,
+        # otherwise any client can forge X-Forwarded-For to dodge its bucket.
+        "trust_proxy": os.getenv("RATE_LIMIT_TRUST_PROXY", "0").strip() == "1",
+    }

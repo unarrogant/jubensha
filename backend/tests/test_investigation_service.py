@@ -18,6 +18,14 @@ class FakeRepository:
         self.save_count += 1
         return self.room
 
+    def mutate(self, room_id, mutate):
+        room = self.get(room_id)
+        if room is None:
+            return None
+        result = mutate(room)
+        self.save_count += 1
+        return room, result
+
 
 class FakeBundleLoader:
     def __init__(self, bundle):
@@ -94,7 +102,8 @@ def test_investigation_location_and_object_are_stage_bound(room, bundle):
 
     repeated = service.inspect_object("ROOM1", "PLAYER1", "crime_scene", "壁炉灰烬")
     assert repeated["clue_id"] is None
-    assert "already been searched" in repeated["message"]
+    assert repeated["message"] == "你什么也没再找到。"
+    assert repeated["already_discovered"] is True
 
 
 def test_ambient_location_never_releases_clue(room, bundle):
@@ -103,7 +112,8 @@ def test_ambient_location_never_releases_clue(room, bundle):
 
     result = service.inspect_object("ROOM1", "PLAYER1", "hall", "墙壁")
     assert result["clue_id"] is None
-    assert result["message"] == "You find nothing more."
+    assert result["message"] == "你什么也没再找到。"
+    assert result["already_discovered"] is False
 
 
 def test_reasoning_rule_is_idempotent(room, bundle):

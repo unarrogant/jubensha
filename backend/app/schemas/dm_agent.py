@@ -15,8 +15,10 @@ ToolStatus = Literal[
     "success",
     "already_triggered",
     "not_found",
+    "incomplete",
     "forbidden",
     "invalid_argument",
+    "rejected",
     "error",
 ]
 AgentFailureCode = Literal[

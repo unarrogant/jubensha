@@ -189,15 +189,20 @@ class GameService:
         if suspect_id not in valid_suspect_ids:
             raise ValueError("无效的指认对象")
 
-        votes = room.setdefault("votes", {})
-        if player_id in votes:
-            raise ValueError("你已经投过票了，每名玩家只能投一票")
+        def record_vote(fresh_room: dict) -> int:
+            votes = fresh_room.setdefault("votes", {})
+            # 重复提交和并发提交都走这里，每名玩家只会留下第一票。
+            if player_id in votes:
+                raise ValueError("你已经投过票了，每名玩家只能投一票")
+            votes[player_id] = suspect_id
+            return len(votes)
 
-        votes[player_id] = suspect_id
-        self.room_repository.save(room_id)
+        updated = self.room_repository.mutate(room_id, record_vote)
+        if updated is None:
+            raise FileNotFoundError("房间不存在")
         return {
             "submitted": True,
-            "vote_count": len(votes),
+            "vote_count": updated[1],
             "required_votes": room.get("required_players", 0),
         }
 
@@ -419,21 +424,27 @@ class GameService:
         if player_id in {best_speaker_id, best_reasoner_id}:
             raise ValueError("You cannot vote for yourself in peer review")
 
-        reviews = room.setdefault("peer_reviews", {})
-        if player_id in reviews:
-            raise ValueError("Your peer review has already been submitted")
-        reviews[player_id] = {
-            "best_speaker_id": best_speaker_id,
-            "best_reasoner_id": best_reasoner_id,
-            "submitted_at": datetime.now(timezone.utc).isoformat(),
-        }
-        self.room_repository.save(room_id)
+        def record_review(fresh_room: dict) -> int:
+            reviews = fresh_room.setdefault("peer_reviews", {})
+            if player_id in reviews:
+                raise ValueError("Your peer review has already been submitted")
+            reviews[player_id] = {
+                "best_speaker_id": best_speaker_id,
+                "best_reasoner_id": best_reasoner_id,
+                "submitted_at": datetime.now(timezone.utc).isoformat(),
+            }
+            return len(reviews)
+
+        updated = self.room_repository.mutate(room_id, record_review)
+        if updated is None:
+            raise FileNotFoundError("Room not found")
+        submitted_count = updated[1]
         required_count = len(player_ids)
         return {
             "submitted": True,
-            "submitted_count": len(reviews),
+            "submitted_count": submitted_count,
             "required_count": required_count,
-            "results_revealed": len(reviews) >= required_count,
+            "results_revealed": submitted_count >= required_count,
         }
 
     def _activate_stage(

@@ -1,15 +1,49 @@
+import logging
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from pathlib import Path
+from redis import Redis
 from app.api.router import api_router
+from app.config import get_rate_limit_config, get_storage_config
+from app.infrastructure.observability import (
+    RequestContextMiddleware,
+    configure_logging,
+    metrics,
+)
+from app.infrastructure.rate_limit import RateLimitMiddleware, TokenBucket
 from app.infrastructure.scripts.loader import CONTENT_ROOT
+
+configure_logging()
+logger = logging.getLogger("app.main")
 
 app=FastAPI(
     title="幕间戏语",
     version="0.1.0"
 )
 
+
+def _install_rate_limit() -> bool:
+    """Add the Redis token-bucket limiter, or run without it.
+
+    Rate limiting must never be a new reason for the game to be unavailable,
+    so a Redis failure at boot only costs the protection layer.
+    """
+    try:
+        settings = get_rate_limit_config()
+        client = Redis.from_url(get_storage_config()["redis_url"], decode_responses=True)
+        app.add_middleware(RateLimitMiddleware, bucket=TokenBucket(client), settings=settings)
+    except Exception as error:
+        logger.warning("rate limit disabled reason=%s", error)
+        return False
+    return bool(settings["enabled"])
+
+
+_limit_enabled = _install_rate_limit()
+
+# Added after CORS so it is the outermost layer: every response, including a
+# 429 or a preflight, carries the request id and is measured.
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
@@ -25,6 +59,8 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+app.add_middleware(RequestContextMiddleware)
+
 app.include_router(
     api_router,
     prefix="/api"
@@ -35,7 +71,14 @@ async def health():
     return {
         "status":"ok",
         "message":"剧本杀后端运行正常",
+        "rate_limit":"enabled" if _limit_enabled else "disabled",
     }
+
+
+@app.get("/api/metrics")
+async def runtime_metrics():
+    """Latency histograms per route plus internal storage timings."""
+    return metrics.snapshot()
 
 app.mount(
     "/content",
