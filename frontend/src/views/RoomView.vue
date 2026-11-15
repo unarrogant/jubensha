@@ -165,9 +165,13 @@ const endingData = computed(() => gameState.value?.ending || null);
 const endingVoteRows = computed(() => {
   const ending = endingData.value;
   if (!ending) return [];
-  const names = Object.fromEntries(
-    (ending.character_fate_list || []).map((item) => [item.character_id, item.character_name]),
-  );
+  // 选项式投票（如 nian-beast）的票数是选项 id，先并进名字表，避免直接显示原始 id。
+  const names = {
+    ...Object.fromEntries(
+      (ending.character_fate_list || []).map((item) => [item.character_id, item.character_name]),
+    ),
+    ...(ending.vote_option_names || {}),
+  };
   return Object.entries(ending.vote_counts || {})
     .map(([characterId, count]) => ({
       characterId,
@@ -1228,7 +1232,7 @@ onBeforeUnmount(() => {
               <p class="help">请选择你认为最合理的最终答案。每名玩家只能投票一次。</p>
               <div class="opts">
                 <label
-                  v-for="candidate in voteStatus.candidates"
+                  v-for="(candidate, index) in voteStatus.candidates"
                   :key="candidate.suspect_id"
                   class="opt"
                   :class="{ sel: selectedSuspectId === candidate.suspect_id }"
@@ -1240,7 +1244,8 @@ onBeforeUnmount(() => {
                     :value="candidate.suspect_id"
                     :disabled="voteStatus.has_voted || submittingVote"
                   />
-                  <span class="ava">
+                  <span v-if="candidate.kind === 'option'" class="ava">{{ index + 1 }}</span>
+                  <span v-else class="ava">
                     <img
                       v-if="roomStore.getAssetUrl(script, candidate.avatar)"
                       :src="roomStore.getAssetUrl(script, candidate.avatar)"

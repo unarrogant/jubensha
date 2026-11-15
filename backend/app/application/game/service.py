@@ -74,6 +74,20 @@ class GameService:
                 return stage
         return None
 
+    def _vote_options(self, bundle: dict) -> list[dict]:
+        """剧本在 manifest.vote_config 里声明选项时，投票按选项进行，而不是指认角色。
+
+        nian-beast、laoshan-taoist 这类"选择如何回应"的剧本用选项投票，
+        macbeth、red-hair-league 这类"指认凶手"的剧本没有 vote_config，仍投角色。
+        """
+        manifest = bundle.get("manifest") or {}
+        vote_config = manifest.get("vote_config") or {}
+        return [
+            option
+            for option in (vote_config.get("options") or [])
+            if option.get("id")
+        ]
+
     def _public_ending(self, room: dict, bundle: dict) -> dict | None:
         """Expose ending facts with character names for the final replay panel."""
         ending = room.get("ending")
@@ -85,13 +99,21 @@ class GameService:
             for character in bundle.get("characters", [])
             if character.get("id")
         }
+        vote_option_names = {
+            option["id"]: option.get("name")
+            for option in self._vote_options(bundle)
+        }
         public_ending = dict(ending)
-        public_ending["suspect_name"] = character_names.get(
-            ending.get("suspect_id")
+        # 选项式投票的 suspect_id 是选项 id，需要回落到选项名，否则前端只能显示原始 id。
+        public_ending["suspect_name"] = (
+            character_names.get(ending.get("suspect_id"))
+            or vote_option_names.get(ending.get("suspect_id"))
         )
-        public_ending["winner_name"] = character_names.get(
-            ending.get("winner")
+        public_ending["winner_name"] = (
+            character_names.get(ending.get("winner"))
+            or ending.get("winner")
         )
+        public_ending["vote_option_names"] = vote_option_names
         public_ending["character_fate_list"] = [
             {
                 "character_id": character_id,
@@ -181,13 +203,19 @@ class GameService:
             room["script_id"],
             room["script_version"],
         )
-        valid_suspect_ids = {
-            character.get("id")
-            for character in bundle.get("characters", [])
-            if character.get("id")
-        }
-        if suspect_id not in valid_suspect_ids:
-            raise ValueError("无效的指认对象")
+        options = self._vote_options(bundle)
+        if options:
+            valid_vote_ids = {option["id"] for option in options}
+            invalid_message = "无效的投票选项"
+        else:
+            valid_vote_ids = {
+                character.get("id")
+                for character in bundle.get("characters", [])
+                if character.get("id")
+            }
+            invalid_message = "无效的指认对象"
+        if suspect_id not in valid_vote_ids:
+            raise ValueError(invalid_message)
 
         def record_vote(fresh_room: dict) -> int:
             votes = fresh_room.setdefault("votes", {})
@@ -229,14 +257,23 @@ class GameService:
             for character in bundle.get("characters", [])
         }
         suspect_id = room.get("votes", {}).get(player_id)
-        return {
-            "has_voted": suspect_id is not None,
-            "suspect_id": suspect_id,
-            "vote_count": len(room.get("votes", {})),
-            "required_votes": room.get("required_players", 0),
-            "candidates": [
+        options = self._vote_options(bundle)
+        if options:
+            candidates = [
+                {
+                    "suspect_id": option["id"],
+                    "kind": "option",
+                    "character_name": option.get("name"),
+                    "player_name": option.get("description"),
+                    "avatar": None,
+                }
+                for option in options
+            ]
+        else:
+            candidates = [
                 {
                     "suspect_id": candidate.get("character_id"),
+                    "kind": "character",
                     "character_name": character_map.get(
                         candidate.get("character_id"),
                         {},
@@ -249,7 +286,13 @@ class GameService:
                 }
                 for candidate in room.get("players", [])
                 if candidate.get("character_id")
-            ],
+            ]
+        return {
+            "has_voted": suspect_id is not None,
+            "suspect_id": suspect_id,
+            "vote_count": len(room.get("votes", {})),
+            "required_votes": room.get("required_players", 0),
+            "candidates": candidates,
         }
 
     def resolve_ending(self, room_id: str) -> dict:
@@ -283,31 +326,23 @@ class GameService:
         if len(leaders) > 1:
             result = {
                 "id": "ending_tied_vote",
-                "title": "A Deadlock Before the Crown",
-                "narrative": "The highest vote is tied, and the court cannot agree on a single accusation. Macbeth and Lady Macbeth use the division to bury the truth, leaving Scotland's crown beneath a shadow of suspicion and blood.",
+                "title": "A Divided Verdict",
+                "narrative": "The highest vote is tied, and the table cannot settle on a single answer. The truth stays buried beneath competing certainties, and the unresolved question follows everyone out of the room.",
                 "truth_reveal": [
-                    "The final vote produced no single leading suspect.",
-                    "Macbeth killed Duncan with the poisoned dagger, while Lady Macbeth helped plan the murder and stage the scene.",
-                    "Banquo suspected the conspiracy but remained silent, while the other characters' political secrets distracted the investigation.",
+                    "The final vote produced no single leading answer.",
+                    "The decisive evidence exists, but the group never agreed on one reading of it.",
                 ],
-                "character_fates": {
-                    "banquo": "Banquo survives the accusation for now, but Macbeth later has him murdered to protect the throne.",
-                    "macbeth": "With no united accusation against him, Macbeth claims the Scottish crown and rules through fear.",
-                    "lady_macbeth": "Lady Macbeth becomes queen, but guilt gradually destroys her peace of mind.",
-                    "macduff": "Macduff refuses to accept the unresolved verdict and begins gathering resistance against Macbeth.",
-                    "malcolm": "Malcolm escapes to England, where he prepares to challenge Macbeth's rule.",
-                },
-                "winner": "macbeth",
+                "character_fates": {},
+                "winner": None,
                 "suspect_id": None,
             }
         elif matched_ending is None:
             result = {
                 "id": "ending_no_consensus",
-                "title": "No Valid Accusation",
-                "narrative": "The court fails to produce a valid accusation. The truth remains obscured, and suspicion continues to haunt every corridor of the castle.",
+                "title": "No Valid Answer",
+                "narrative": "The table fails to produce a valid final answer. The truth remains obscured, and the same questions will return.",
                 "truth_reveal": [
-                    "Macbeth killed Duncan, and Lady Macbeth helped prepare and conceal the crime.",
-                    "The investigation failed to turn the available evidence into a valid final accusation.",
+                    "The investigation never turned the available evidence into a valid final answer.",
                 ],
                 "character_fates": {},
                 "winner": None,
