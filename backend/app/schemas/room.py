@@ -20,6 +20,7 @@ class RoomListItem(RoomPublic):
     created_at:str
 
 class RoomCreateResponse(RoomPublic):
+    stage_vote_token: str
     host_player_id:str
 
 class RoomStart(BaseModel):

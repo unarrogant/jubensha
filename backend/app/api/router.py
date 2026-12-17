@@ -9,7 +9,6 @@ api_router=APIRouter()
 
 api_router.include_router(
     rooms_router,
-    prefix="/rooms",
     tags=["房间"]
 )
 

@@ -3,8 +3,8 @@ import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { ArrowLeft, Check, Copy, Crown, Play, Share2 } from "@lucide/vue";
 import HubHeader from "../components/HubHeader.vue";
-import { exitRoom as requestExitRoom, getRoom, getRoomPlayers, startRoom } from "../services/api";
-import { RoomWebSocket } from "../services/websocket";
+import { exitRoom as requestExitRoom, getRoom, getRoomPlayers, getRoomSync, startRoom } from "../services/api";
+import { RoomWebSocket, SYNC_INTERVAL } from "../services/websocket";
 import { useRoomStore } from "../stores/room";
 
 const route = useRoute();
@@ -20,6 +20,11 @@ const connectionState = ref("connecting");
 const copied = ref("");
 let roomSocket = null;
 let lobbySyncTimer = null;
+let initialWait = null;
+let syncKey = "";
+let disposed = false;
+let lobbyVersion = 0;
+let checking = false;
 
 const roomId = computed(() => String(route.params.roomId).toUpperCase());
 const session = computed(() => roomStore.readSession(roomId.value));
@@ -55,26 +60,35 @@ const chips = computed(() => {
 });
 
 async function loadLobby({ quiet = false } = {}) {
-  if (quiet && (loading.value || starting.value)) return;
+  if (checking || (quiet && (loading.value || starting.value))) return;
+  checking = true;
+  const version = lobbyVersion;
   errorMessage.value = "";
 
   try {
-    const [roomData, playerData] = await Promise.all([
-      getRoom(roomId.value),
-      getRoomPlayers(roomId.value),
-    ]);
+    const playerId = session.value?.playerId;
+    const snapshot = playerId
+      ? await getRoomSync(roomId.value, playerId, syncKey)
+      : await loadPublicLobby();
+    if (disposed || version !== lobbyVersion || !snapshot.room) return;
+    syncKey = snapshot.sync_key || "";
+    room.value = snapshot.room;
+    players.value = snapshot.players;
 
-    room.value = roomData;
-    players.value = playerData;
-
-    if (roomData.status === "playing") {
+    if (snapshot.room.status !== "waiting" && session.value) {
       await router.replace(`/room/${roomId.value}`);
     }
   } catch (error) {
-    errorMessage.value = error.message;
+    if (!disposed && version === lobbyVersion) errorMessage.value = error.message;
   } finally {
+    checking = false;
     loading.value = false;
   }
+}
+
+async function loadPublicLobby() {
+  const [room, players] = await Promise.all([getRoom(roomId.value), getRoomPlayers(roomId.value)]);
+  return { room, players };
 }
 
 function connectRoom() {
@@ -90,8 +104,6 @@ function connectRoom() {
 
   roomSocket.on("open", () => {
     connectionState.value = "online";
-    // Recover the latest player list after an initial connection or reconnect.
-    void loadLobby({ quiet: true });
   });
   roomSocket.on("close", () => {
     connectionState.value = "reconnecting";
@@ -100,7 +112,12 @@ function connectRoom() {
     connectionState.value = "reconnecting";
   });
   roomSocket.on("message", async (event) => {
-    if (event.type === "LOBBY_UPDATED" || event.type === "GAME_STARTED") {
+    if (["LOBBY_UPDATED", "GAME_STARTED", "ROOM_SYNC"].includes(event.type)) {
+      lobbyVersion++;
+      clearTimeout(initialWait);
+      loading.value = false;
+      errorMessage.value = "";
+      syncKey = event.sync_key || "";
       if (event.room) room.value = { ...room.value, ...event.room };
       if (Array.isArray(event.players)) {
         players.value = event.players;
@@ -108,7 +125,7 @@ function connectRoom() {
         await loadLobby({ quiet: true });
       }
     }
-    if (event.type === "GAME_STARTED") {
+    if (event.type === "GAME_STARTED" || (event.room && event.room.status !== "waiting")) {
       await router.replace(`/room/${roomId.value}`);
     }
   });
@@ -173,25 +190,19 @@ const connectionLabel = computed(() => {
   return "正在重连";
 });
 
-onMounted(async () => {
-  if (!roomStore.scripts.length) {
-    try {
-      await roomStore.loadScripts();
-    } catch {
-      // 即使剧本简介失败，房间状态仍可单独加载。
-    }
-  }
-
-  await loadLobby();
+onMounted(() => {
+  if (!roomStore.scripts.length) void roomStore.loadScripts().catch(() => {});
   connectRoom();
+  if (roomSocket) initialWait = window.setTimeout(() => void loadLobby(), 3000);
+  else void loadLobby();
   lobbySyncTimer = window.setInterval(() => {
-    if (room.value?.status === "waiting") {
-      void loadLobby({ quiet: true });
-    }
-  }, 2000);
+    if (!room.value || room.value.status === "waiting") void loadLobby({ quiet: true });
+  }, SYNC_INTERVAL);
 });
 
 onBeforeUnmount(() => {
+  disposed = true;
+  clearTimeout(initialWait);
   if (lobbySyncTimer) window.clearInterval(lobbySyncTimer);
   roomSocket?.close();
 });

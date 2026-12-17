@@ -3,6 +3,8 @@ from datetime import datetime,timezone,timedelta
 import random
 
 from app.interfaces.ports import RoomRepositoryPort, ScriptBundlePort
+from app.application.game.stage_poll import public_poll
+from app.application.game.identity import display_name
 
 class GameService:
     def __init__(
@@ -55,6 +57,7 @@ class GameService:
             "vote_open": False,
         }
         room["votes"] = {}
+        room.pop("stage_poll", None)
         room["peer_reviews"] = {}
         room.pop("ending", None)
         room["initial_clues_released"] = False
@@ -77,8 +80,7 @@ class GameService:
     def _vote_options(self, bundle: dict) -> list[dict]:
         """剧本在 manifest.vote_config 里声明选项时，投票按选项进行，而不是指认角色。
 
-        nian-beast、laoshan-taoist 这类"选择如何回应"的剧本用选项投票，
-        macbeth、red-hair-league 这类"指认凶手"的剧本没有 vote_config，仍投角色。
+        未配置投票选项的剧本直接按角色投票。
         """
         manifest = bundle.get("manifest") or {}
         vote_config = manifest.get("vote_config") or {}
@@ -130,11 +132,11 @@ class GameService:
         if room is None:
             raise FileNotFoundError("房间不存在")
 
-        game=room.get("game",{})
-        bundle=self.bundle_loader.load(
-            room["script_id"],
-            room["script_version"],
-        )
+        return self.public_state_for(room, self.bundle_loader.load(room["script_id"], room["script_version"]))
+
+    def public_state_for(self, room: dict, bundle: dict) -> dict:
+        game = room.get("game", {})
+        now = datetime.now(timezone.utc)
         stage=self._find_stage(
             bundle.get("stages",[]),
             game.get("stage_id"),
@@ -154,13 +156,16 @@ class GameService:
                 0,
                 int(
                     (
-                        deadline-datetime.now(timezone.utc)
+                        deadline-now
                     ).total_seconds()
                 ),
             )
 
         return {
             "room_id":room["id"],
+            "revision": room.get("revision", 0),
+            "server_time": now.isoformat(),
+            "stage_poll": public_poll(room, now),
             "room_status":room["status"],
             "stage_id":game.get("stage_id"),
             "stage_name":stage.get("name") if stage else None,
@@ -205,7 +210,8 @@ class GameService:
         )
         options = self._vote_options(bundle)
         if options:
-            valid_vote_ids = {option["id"] for option in options}
+            choices = {o.get("public_id", o["id"]): o["id"] for o in options}
+            valid_vote_ids = set(choices)
             invalid_message = "无效的投票选项"
         else:
             valid_vote_ids = {
@@ -216,8 +222,15 @@ class GameService:
             invalid_message = "无效的指认对象"
         if suspect_id not in valid_vote_ids:
             raise ValueError(invalid_message)
+        if options:
+            suspect_id = choices[suspect_id]
 
         def record_vote(fresh_room: dict) -> int:
+            current = fresh_room.get("game", {})
+            deadline = current.get("stage_deadline")
+            if (current.get("stage_id") != "voting" or not current.get("vote_open")
+                    or (deadline and datetime.fromisoformat(deadline) <= datetime.now(timezone.utc))):
+                raise ValueError("最终投票已结束")
             votes = fresh_room.setdefault("votes", {})
             # 重复提交和并发提交都走这里，每名玩家只会留下第一票。
             if player_id in votes:
@@ -239,6 +252,9 @@ class GameService:
         if room is None:
             raise FileNotFoundError("房间不存在")
 
+        return self.vote_status_for(room, player_id, self.bundle_loader.load(room["script_id"], room["script_version"]))
+
+    def vote_status_for(self, room: dict, player_id: str, bundle: dict) -> dict:
         player_exists = any(
             item.get("id") == player_id
             for item in room.get("players", [])
@@ -248,10 +264,6 @@ class GameService:
         if room.get("game", {}).get("stage_id") not in {"voting", "ending"}:
             raise ValueError("投票尚未开始")
 
-        bundle = self.bundle_loader.load(
-            room["script_id"],
-            room["script_version"],
-        )
         character_map = {
             character.get("id"): character
             for character in bundle.get("characters", [])
@@ -259,9 +271,11 @@ class GameService:
         suspect_id = room.get("votes", {}).get(player_id)
         options = self._vote_options(bundle)
         if options:
+            public_ids = {o["id"]: o.get("public_id", o["id"]) for o in options}
+            suspect_id = public_ids.get(suspect_id, suspect_id)
             candidates = [
                 {
-                    "suspect_id": option["id"],
+                    "suspect_id": public_ids[option["id"]],
                     "kind": "option",
                     "character_name": option.get("name"),
                     "player_name": option.get("description"),
@@ -274,10 +288,9 @@ class GameService:
                 {
                     "suspect_id": candidate.get("character_id"),
                     "kind": "character",
-                    "character_name": character_map.get(
-                        candidate.get("character_id"),
-                        {},
-                    ).get("name"),
+                    "character_name": display_name(
+                        character_map.get(candidate.get("character_id"), {}), room["game"]["stage_id"],
+                    ),
                     "player_name": candidate.get("name"),
                     "avatar": character_map.get(
                         candidate.get("character_id"),
@@ -356,15 +369,21 @@ class GameService:
 
         result["vote_counts"] = dict(tally)
         result["total_votes"] = len(votes)
-        room["ending"] = result
-        room.setdefault("game", {})["ending_id"] = result["id"]
-        self.room_repository.save(room_id)
+        def publish(fresh):
+            fresh["ending"] = result
+            fresh.setdefault("game", {})["ending_id"] = result["id"]
+
+        if self.room_repository.mutate(room_id, publish) is None:
+            raise FileNotFoundError("房间不存在")
         return result
 
     def get_peer_review_status(self, room_id: str, player_id: str) -> dict:
         room = self.room_repository.get(room_id)
         if room is None:
             raise FileNotFoundError("Room not found")
+        return self.peer_review_for(room, player_id, self.bundle_loader.load(room["script_id"], room["script_version"]))
+
+    def peer_review_for(self, room: dict, player_id: str, bundle: dict) -> dict:
         if room.get("game", {}).get("stage_id") != "ending":
             raise ValueError("Peer review is available only after the final reveal")
 
@@ -376,7 +395,6 @@ class GameService:
         if current_player is None:
             raise ValueError("Player is not in this room")
 
-        bundle = self.bundle_loader.load(room["script_id"], room["script_version"])
         character_names = {
             item.get("id"): item.get("name")
             for item in bundle.get("characters", [])
@@ -488,6 +506,7 @@ class GameService:
             stage:dict,
             now:datetime,
     )->None:
+        room.pop("stage_poll", None)
         duration_seconds=int(
             stage.get("duration_seconds")
         )
@@ -576,44 +595,50 @@ class GameService:
                 f"找不到下一个阶段：{next_stage_id}"
             )
 
-        self._activate_stage(
-            room,
-            next_stage,
-            now,
-        )
+        def advance(fresh: dict) -> None:
+            current = fresh.get("game", {})
+            if (fresh.get("status") == "playing"
+                    and current.get("stage_started_at") == game.get("stage_started_at")
+                    and current.get("stage_deadline") == deadline_text):
+                self._activate_stage(fresh, next_stage, now)
 
-        self.room_repository.save(room_id)
-
-        return room["game"]
+        updated = self.room_repository.mutate(room_id, advance)
+        if updated is None:
+            raise FileNotFoundError("房间不存在")
+        return updated[0]["game"]
 
     def finish(self, room_id: str) -> dict:
-        room = self.room_repository.get(room_id)
+        def finish_game(room):
+            game = room.setdefault("game", {})
+            game["stage_status"] = "finished"
+            game["dm_status"] = "stopped"
+            room["status"] = "ended"
+            room["dm_status"] = "stopped"
 
-        if room is None:
+        updated = self.room_repository.mutate(room_id, finish_game)
+        if updated is None:
             raise FileNotFoundError("房间不存在")
-
-        game = room.setdefault("game", {})
-        game["stage_status"] = "finished"
-        game["dm_status"] = "stopped"
-        room["status"] = "ended"
-        room["dm_status"] = "stopped"
-        self.room_repository.save(room_id)
-        return room
+        return updated[0]
 
     def release_initial_clues(self, room_id: str) -> list[dict]:
-        """进入搜证阶段前，给每位玩家随机发一张非搜证/非推理线索。"""
         room = self.room_repository.get(room_id)
         if room is None:
             raise FileNotFoundError("房间不存在")
+        if room.get("initial_clues_released"):
+            return []
+        bundle = self.bundle_loader.load(room["script_id"], room["script_version"])
+        updated = self.room_repository.mutate(room_id, lambda fresh: self._release_clues(fresh, bundle))
+        if updated is None:
+            raise FileNotFoundError("房间不存在")
+        return updated[1]
+
+    @staticmethod
+    def _release_clues(room: dict, bundle: dict) -> list[dict]:
         if room.get("status") != "playing":
             raise ValueError("游戏尚未开始")
         if room.get("initial_clues_released"):
             return []
-
-        bundle = self.bundle_loader.load(
-            room["script_id"],
-            room["script_version"],
-        )
+        room["initial_clues_released"] = True
         stages = bundle.get("stages", [])
         investigation_stage = next(
             (item for item in stages if item.get("id") == "investigation"),
@@ -621,8 +646,6 @@ class GameService:
         )
         release = investigation_stage.get("initial_clue_release") or {}
         if release.get("enabled", True) is False:
-            room["initial_clues_released"] = True
-            self.room_repository.save(room_id)
             return []
 
         # 从地点可搜出的 clue_id 和 unlock_rules 解锁的 clue_id 中排除，
@@ -651,8 +674,6 @@ class GameService:
             and clue.get("id") not in reasoning_ids
         ]
         if not candidates:
-            room["initial_clues_released"] = True
-            self.room_repository.save(room_id)
             return []
 
         target = release.get("target", "all")
@@ -678,8 +699,6 @@ class GameService:
                     "clue_id": clue_id,
                     "clue": clue,
                 })
-            room["initial_clues_released"] = True
-            self.room_repository.save(room_id)
             return released
 
         # 私密模式下才按玩家分别发放；候选不足时允许重复。
@@ -705,6 +724,4 @@ class GameService:
                 "clue": clue,
             })
 
-        room["initial_clues_released"] = True
-        self.room_repository.save(room_id)
         return released

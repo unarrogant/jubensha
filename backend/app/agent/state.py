@@ -41,3 +41,8 @@ class DMState(TypedDict, total=False):
     event_payload: dict[str, Any]
     agent_action: AgentAction
     tool_called_this_turn: bool
+    tool_used: bool
+    tool_name: str | None
+    tool_status: str | None
+    tool_data: dict[str, Any]
+    tool_deadline: float | None

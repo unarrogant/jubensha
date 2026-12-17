@@ -23,7 +23,8 @@ class RoomRepository(RoomRepositoryPort):
 
         # Redis 是实时首选；Redis 中没有的房间从 MySQL 恢复到 Redis。
         # 只按主键差异取回缺失的快照，避免每次启动都全表读取 JSON payload。
-        redis_room_ids = {room.get("id") for room in self._redis_store.list_all()}
+        redis_rooms = self._redis_store.list_all()
+        redis_room_ids = {room.get("id") for room in redis_rooms}
         missing_room_ids = [
             room_id
             for room_id in self._mysql_store.list_room_ids()
@@ -31,6 +32,14 @@ class RoomRepository(RoomRepositoryPort):
         ]
         for room in self._mysql_store.get_many(missing_room_ids):
             self._redis_store.save(room)
+            redis_room_ids.add(room.get("id"))
+            redis_rooms.append(room)
+
+        # The lobby ZSET is derived state.  Rebuild it once during startup so
+        # existing deployments gain the index without a data migration and
+        # stale members left by an interrupted process are removed.
+        self._redis_store.rebuild_waiting_index(redis_rooms)
+        self.restored_room_ids = tuple(room["id"] for room in redis_rooms)
 
     def save(self, room_id: str) -> dict | None:
         room = self._rooms.get(room_id)
@@ -114,6 +123,7 @@ class RoomRepository(RoomRepositoryPort):
             self,
             script_id:str,
             host_name:str,
+            *, voter_key: str | None = None,
     )->dict:
         manifest=self._script_loader.load_manifest(script_id)
 
@@ -133,6 +143,7 @@ class RoomRepository(RoomRepositoryPort):
             "required_players":manifest["player_count"],
             "player_count":1,
             "host_player_id":host["id"],
+            "stage_voter_keys": {host["id"]: voter_key},
             "created_at":datetime.now(timezone.utc).isoformat(),
             "players":[host],
             "exited_player_ids": [],
@@ -157,7 +168,7 @@ class RoomRepository(RoomRepositoryPort):
 
         return None
 
-    def join(self,room_id:str,name:str)->dict|None:
+    def join(self,room_id:str,name:str, *, voter_key: str | None = None)->dict|None:
         def take_seat(room: dict) -> dict:
             if room["status"]!="waiting":
                 raise ValueError("当前房间不能加入")
@@ -172,6 +183,7 @@ class RoomRepository(RoomRepositoryPort):
             }
 
             room["players"].append(player)
+            room.setdefault("stage_voter_keys", {})[player["id"]] = voter_key
             room["player_count"]+=1
             return player
 
@@ -228,17 +240,38 @@ class RoomRepository(RoomRepositoryPort):
         return None if updated is None else updated[0]
 
     def list_waiting(self)->list[dict]:
-        rooms = [
-            room
-            for room in self._list_rooms()
-            if room["status"] == "waiting"
-            and room["player_count"] < room["required_players"]
-        ]
-        return sorted(
-            rooms,
-            key=lambda room: room.get("created_at", ""),
-            reverse=True,
-        )
+        return self._redis_store.list_waiting_indexed()
+
+    def list_waiting_public(self) -> list[dict]:
+        """Return the compact lobby projection with a two-second cache."""
+        cached = self._redis_store.get_lobby_cache()
+        if cached is not None:
+            return cached
+
+        result = []
+        for room in self.list_waiting():
+            host = next(
+                (
+                    player
+                    for player in room.get("players", [])
+                    if player.get("id") == room.get("host_player_id")
+                ),
+                None,
+            )
+            result.append({
+                "id": room["id"],
+                "script_id": room["script_id"],
+                "script_version": room["script_version"],
+                "status": room["status"],
+                "required_players": room["required_players"],
+                "player_count": room["player_count"],
+                "dm_status": room.get("dm_status", "ready"),
+                "host_name": host.get("name") if host else "未知房主",
+                "created_at": room["created_at"],
+            })
+
+        self._redis_store.set_lobby_cache(result)
+        return result
 
     def _list_rooms(self) -> list[dict]:
         with timed("storage", "redis.list_all"):
@@ -258,6 +291,76 @@ class RoomRepository(RoomRepositoryPort):
             rooms.append(room)
         self._rooms.update({room["id"]: room for room in rooms})
         return rooms
+
+    def list_admin_rooms(
+        self,
+        *,
+        status: str | None = None,
+        limit: int = 50,
+    ) -> list[dict]:
+        """Read an indexed, bounded operations page from MySQL.
+
+        Active snapshots and archives are individually ordered/indexed.  The
+        newest ``limit`` rows from each side are sufficient to produce the
+        newest combined ``limit`` rows.
+        """
+        if status not in {None, "waiting", "playing", "active", "ended"}:
+            raise ValueError("无效的房间状态")
+        limit = max(1, min(int(limit), 200))
+        active = self._mysql_store.list_recent(status=status, limit=limit)
+        archived = (
+            self._mysql_store.list_archives(limit=limit)
+            if status in {None, "ended"}
+            else []
+        )
+        unique_rooms = {
+            room.get("id"): room
+            for room in [*active, *archived]
+            if room.get("id")
+        }
+        return sorted(
+            unique_rooms.values(),
+            key=lambda room: room.get("_storage_updated_at", ""),
+            reverse=True,
+        )[:limit]
+
+    def admin_overview_counts(self) -> dict[str, Any]:
+        status_counts = self._mysql_store.count_by_status()
+        for status, total in self._mysql_store.count_archives_by_status().items():
+            status_counts[status] = status_counts.get(status, 0) + total
+
+        by_script: dict[str, dict[str, Any]] = {}
+        rows = [
+            *self._mysql_store.count_by_script_status(),
+            *self._mysql_store.count_archives_by_script_status(),
+        ]
+        for row in rows:
+            script_id = row.get("script_id")
+            if not script_id:
+                continue
+            status = row.get("room_status") or "ended"
+            entry = by_script.setdefault(
+                script_id,
+                {
+                    "script_id": script_id,
+                    "total": 0,
+                    "waiting": 0,
+                    "playing": 0,
+                    "ended": 0,
+                },
+            )
+            total = int(row.get("total", 0))
+            entry["total"] += total
+            entry[status] = entry.get(status, 0) + total
+
+        return {
+            "total_rooms": sum(status_counts.values()),
+            "status_counts": status_counts,
+            "script_counts": sorted(
+                by_script.values(),
+                key=lambda entry: (-entry["total"], entry["script_id"]),
+            ),
+        }
 
     def mark_player_exited(self, room_id: str, player_id: str) -> dict:
         room = self.get(room_id)
@@ -328,6 +431,7 @@ class RoomRepository(RoomRepositoryPort):
             }
 
         room["players"] = [item for item in players if item.get("id") != player_id]
+        room.get("stage_voter_keys", {}).pop(player_id, None)
         room["player_count"] = len(room["players"])
         self.save(room_id)
         return {

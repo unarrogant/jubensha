@@ -83,7 +83,7 @@ const currentView = computed(() => VIEWS.find((item) => item.key === view.value)
 function count(key) {
   if (key === "ai") return adminStore.runCount;
   if (key === "scripts") return adminStore.scriptCount;
-  return rooms.value.length;
+  return adminStore.roomTotal;
 }
 
 function num(value) {
@@ -143,17 +143,18 @@ const visibleRooms = computed(() => {
 
 const kpis = computed(() => {
   const list = rooms.value;
-  const waiting = list.filter((room) => room.status === "waiting").length;
-  const playing = list.filter((room) => ["playing", "active"].includes(room.status)).length;
-  const ended = list.filter((room) => room.status === "ended").length;
+  const counts = adminStore.overview.status_counts || {};
+  const waiting = counts.waiting || 0;
+  const playing = (counts.playing || 0) + (counts.active || 0);
+  const ended = counts.ended || 0;
   const failed = list.reduce((sum, room) => sum + room.failedRuns + room.toolFailed, 0);
   return [
-    { label: "房间总数", value: num(list.length), note: "含进行中与已结束" },
+    { label: "房间总数", value: num(adminStore.roomTotal), note: "含进行中与已结束" },
     { label: "进行中", value: num(playing), note: `等待 ${waiting} · 结束 ${ended}`, cls: "good" },
-    { label: "玩家总数", value: num(list.reduce((sum, room) => sum + room.playerCount, 0)), note: "全部席位相加" },
-    { label: "AI 请求", value: num(list.reduce((sum, room) => sum + room.aiRequests, 0)), note: `工具调用 ${num(list.reduce((sum, room) => sum + room.toolCalls, 0))}` },
-    { label: "异常", value: num(failed), note: failed ? "失败运行 + 工具错误" : "暂无失败记录", cls: failed ? "alert" : "" },
-    { label: "线索发放", value: num(list.reduce((sum, room) => sum + room.clueCount, 0)), note: "公开线索同步全员" },
+    { label: "玩家数（近期）", value: num(list.reduce((sum, room) => sum + room.playerCount, 0)), note: `最近 ${list.length} 间房间样本` },
+    { label: "AI 请求（近期）", value: num(list.reduce((sum, room) => sum + room.aiRequests, 0)), note: `工具调用 ${num(list.reduce((sum, room) => sum + room.toolCalls, 0))}` },
+    { label: "异常（近期）", value: num(failed), note: failed ? "失败运行 + 工具错误" : "暂无失败记录", cls: failed ? "alert" : "" },
+    { label: "线索发放（近期）", value: num(list.reduce((sum, room) => sum + room.clueCount, 0)), note: "公开线索同步全员" },
   ];
 });
 
@@ -165,14 +166,15 @@ const eventFeed = computed(() =>
 );
 
 const scriptRows = computed(() => {
-  const ids = [...new Set(rooms.value.map((room) => room.scriptId).filter(Boolean))];
-  return ids.map((scriptId) => {
+  const aggregates = adminStore.overview.script_counts || [];
+  return aggregates.map((aggregate) => {
+    const scriptId = aggregate.script_id;
     const list = rooms.value.filter((room) => room.scriptId === scriptId);
     return {
       scriptId,
-      version: list[0].scriptVersion,
-      rooms: list.length,
-      live: list.filter((room) => ["playing", "active"].includes(room.status)).length,
+      version: list[0]?.scriptVersion || "—",
+      rooms: aggregate.total || 0,
+      live: (aggregate.playing || 0) + (aggregate.active || 0),
       people: list.reduce((sum, room) => sum + room.playerCount, 0),
       events: list.reduce((sum, room) => sum + room.eventCount, 0),
       clues: list.reduce((sum, room) => sum + room.clueCount, 0),
@@ -198,7 +200,10 @@ const recentAudits = computed(() =>
     .slice(0, 12),
 );
 
-const statusOptions = computed(() => ["all", ...new Set(rooms.value.map((room) => room.status))]);
+const statusOptions = computed(() => [
+  "all",
+  ...Object.keys(adminStore.overview.status_counts || {}),
+]);
 const runOptions = computed(() => [
   "all",
   ...new Set(rooms.value.flatMap((room) => room.runs.map((run) => run.status))),
@@ -263,10 +268,19 @@ function toast(text) {
 function go(key) {
   view.value = key;
   eventFilter.value = "all";
+  if (key !== "rooms" && statusFilter.value !== "all") {
+    statusFilter.value = "all";
+    adminStore.load({ status: "all", force: true });
+  }
   if (key === "ai") {
     // 问答审计按房间单独一个接口，切到这个视图才补齐，避免每次轮询都全量拉。
     rooms.value.forEach((room) => adminStore.loadAudit(room.id));
   }
+}
+
+function applyStatusFilter(status) {
+  statusFilter.value = status;
+  adminStore.load({ status, force: true });
 }
 
 function sortBy(key) {
@@ -423,7 +437,7 @@ onBeforeUnmount(() => {
         <div>
           <h1>{{ currentView.label }}</h1>
           <div class="sub">
-            <template v-if="view === 'rooms'">{{ visibleRooms.length }} / {{ rooms.length }} 间 · </template>{{ currentView.sub }}
+            <template v-if="view === 'rooms'">{{ visibleRooms.length }} / {{ adminStore.roomTotal }} 间 · </template>{{ currentView.sub }}
           </div>
         </div>
         <div class="sp"></div>
@@ -439,7 +453,7 @@ onBeforeUnmount(() => {
               type="button"
               class="chip"
               :class="{ on: statusFilter === option }"
-              @click="statusFilter = option"
+              @click="applyStatusFilter(option)"
             >{{ option === "all" ? "全部" : statusCn(option) }}</button>
           </template>
           <template v-else-if="view === 'ai'">
@@ -517,7 +531,7 @@ onBeforeUnmount(() => {
         <!-- 房间 -->
         <template v-else-if="view === 'rooms'">
           <div class="card">
-            <header><h2>房间列表</h2><div class="sp"></div><em>{{ visibleRooms.length }} / {{ rooms.length }}</em></header>
+            <header><h2>房间列表</h2><div class="sp"></div><em>{{ visibleRooms.length }} / {{ adminStore.roomTotal }}</em></header>
             <div v-if="adminStore.loading" class="empty">正在读取房间数据…</div>
             <div v-else-if="!visibleRooms.length" class="empty"><b>没有符合条件的房间</b>换个关键词或清空状态筛选。</div>
             <table v-else>
@@ -632,7 +646,7 @@ onBeforeUnmount(() => {
                   v-for="row in scriptRows"
                   :key="row.scriptId"
                   class="clickable"
-                  @click="statusFilter = 'all'; query = row.scriptId; go('rooms')"
+                  @click="applyStatusFilter('all'); query = row.scriptId; go('rooms')"
                 >
                   <td><b>{{ row.scriptId }}</b> <small style="color: var(--faint)">v{{ row.version }}</small></td>
                   <td class="num">{{ row.rooms }}</td>

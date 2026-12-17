@@ -134,19 +134,16 @@ class ReasoningService:
                 "data": {"reason_code": "CLUE_NOT_FOUND_IN_SCRIPT"},
             }
 
-        reasoning_state = room.setdefault(
-            "reasoning",
-            {"triggered_rule_ids": []},
-        )
-        if rule.get("once", False) and rule_id in reasoning_state["triggered_rule_ids"]:
-            return {
-                "channel": "PRIVATE_MESSAGE",
-                "status": "already_triggered",
-                "message": None,
-                "rule_id": rule_id,
-                "clue_ids": [],
-                "delivery": "triggering_player",
-            }
+        already_triggered = {
+            "channel": "PRIVATE_MESSAGE",
+            "status": "already_triggered",
+            "message": None,
+            "rule_id": rule_id,
+            "clue_ids": [],
+            "delivery": "triggering_player",
+        }
+        if rule_id in player.get("triggered_rule_ids", []):
+            return already_triggered
 
         matched_terms, missing_groups = self._match_required_fact_groups(
             reasoning,
@@ -171,36 +168,12 @@ class ReasoningService:
                 },
             }
 
-        reasoning_state = room.setdefault(
-            "reasoning",
-            {"triggered_rule_ids": []},
-        )
-        if (
-            rule.get("once", False)
-            and rule_id in reasoning_state["triggered_rule_ids"]
-        ):
-            return {
-                "channel": "PRIVATE_MESSAGE",
-                # 这是给 Agent 的内部状态，不直接展示给玩家。
-                "status": "already_triggered",
-                "message": None,
-                "rule_id": rule_id,
-                "clue_ids": [],
-                "delivery": "triggering_player",
-            }
-
-        def trigger(fresh_room: dict) -> bool:
-            fresh_state = fresh_room.setdefault(
-                "reasoning",
-                {"triggered_rule_ids": []},
-            )
-            # 同一条推理被重复提交或并发提交时，只有提交成功的那一次发线索。
+        def trigger(fresh_room: dict) -> list[str] | None:
             if (
-                rule.get("once", False)
-                and rule_id in fresh_state["triggered_rule_ids"]
+                fresh_room["status"] != "playing"
+                or fresh_room.get("game", {}).get("stage_id") != stage_id
             ):
-                return False
-
+                raise ValueError("rule is not allowed in the current stage")
             fresh_player = next(
                 (item for item in fresh_room.get("players", [])
                  if item.get("id") == player_id),
@@ -209,26 +182,25 @@ class ReasoningService:
             if fresh_player is None:
                 raise ValueError("player is not in this room")
 
+            # 规则按玩家独立解锁。不同规则或搜证可能指向同一张卡。
+            triggered = fresh_player.setdefault("triggered_rule_ids", [])
+            if rule_id in triggered:
+                return None
+            triggered.append(rule_id)
             player_clue_ids = fresh_player.setdefault("clue_ids", [])
+            added = []
             for clue_id in clue_ids:
                 if clue_id not in player_clue_ids:
                     player_clue_ids.append(clue_id)
-
-            fresh_state["triggered_rule_ids"].append(rule_id)
-            return True
+                    added.append(clue_id)
+            return added
 
         updated = self.room_repository.mutate(room_id, trigger)
         if updated is None:
             raise FileNotFoundError("room not found")
-        if not updated[1]:
-            return {
-                "channel": "PRIVATE_MESSAGE",
-                "status": "already_triggered",
-                "message": None,
-                "rule_id": rule_id,
-                "clue_ids": [],
-                "delivery": "triggering_player",
-            }
+        added = updated[1]
+        if added is None or (clue_ids and not added):
+            return already_triggered
 
         return {
             "channel": "PRIVATE_MESSAGE",
@@ -238,7 +210,7 @@ class ReasoningService:
                 "Your reasoning revealed a private clue.",
             ),
             "rule_id": rule_id,
-            "clue_ids": clue_ids,
+            "clue_ids": added,
             "delivery": "triggering_player",
             "data": {
                 "matched_terms": matched_terms,

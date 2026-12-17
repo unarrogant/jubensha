@@ -18,8 +18,8 @@ class FakeRoomRepository:
     def get(self, room_id):
         return self.room if room_id == self.room["id"] else None
 
-    def save(self, room_id):
-        return self.room
+    def mutate(self, room_id, update):
+        return self.room, update(self.room)
 
     def record_event(self, room_id, event_type, **kwargs):
         self.events.append((event_type, kwargs))

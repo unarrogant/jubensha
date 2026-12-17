@@ -17,6 +17,11 @@ class InvestigationService:
         if room is None:
             raise FileNotFoundError("房间不存在")
 
+        self._require_investigation(room)
+        return room
+
+    @staticmethod
+    def _require_investigation(room: dict) -> None:
         if room["status"] != "playing":
             raise ValueError("游戏尚未开始")
 
@@ -24,8 +29,6 @@ class InvestigationService:
 
         if game.get("stage_id") != "investigation":
             raise ValueError("当前不是搜证阶段")
-
-        return room
 
     @staticmethod
     def _get_player(
@@ -91,6 +94,9 @@ class InvestigationService:
         self._get_player(room,player_id)
 
         locations=self._load_locations(room)
+        return self.visible_locations_for(room, player_id, locations)
+
+    def visible_locations_for(self, room: dict, player_id: str, locations: dict) -> dict:
         searchable_locations=locations.get("locations",[])
         ambient_locations=locations.get("ambient_locations",[])
 
@@ -101,8 +107,12 @@ class InvestigationService:
             if index < len(ambient_locations):
                 merged.append((ambient_locations[index],False))
 
-        session=self._session_data(room)
-        entered_ids=self._player_list(session,"entered_locations",player_id)
+        session = room.get("investigation", {})
+        def recorded(key: str) -> list:
+            rows = session.get(key, {})
+            return list(rows.get(player_id, [])) if isinstance(rows, dict) else []
+
+        entered_ids = recorded("entered_locations")
         entered=set(entered_ids)
 
         # 物品名只在玩家进入过该地点之后下发，进门前后是同一条保密边界。
@@ -118,9 +128,7 @@ class InvestigationService:
 
         return {
             "entered_location_ids":list(entered_ids),
-            "searched_object_ids":list(
-                self._player_list(session,"inspected_object_ids",player_id)
-            ),
+            "searched_object_ids": recorded("inspected_object_ids"),
             "locations":public_locations,
         }
 
@@ -238,6 +246,8 @@ class InvestigationService:
             )
 
         def enter(fresh_room: dict) -> None:
+            self._require_investigation(fresh_room)
+            self._get_player(fresh_room, player_id)
             fresh_session = self._session_data(fresh_room)
             fresh_entered = self._player_list(
                 fresh_session, "entered_locations", player_id
@@ -261,38 +271,6 @@ class InvestigationService:
             ] if searchable else []
 
         return response
-
-    def _find_clue(self, room: dict, clue_id: str) -> dict:
-        bundle = self.bundle_loader.load(
-            room["script_id"],
-            room["script_version"],
-        )
-        for clue in bundle.get("clues", []):
-            if clue.get("id") == clue_id:
-                return clue
-        return {}
-
-    def _release_clue(
-        self,
-        room: dict,
-        player: dict,
-        clue_id: str,
-        visibility: str,
-    ) -> None:
-        """记录线索归属；公开线索同时进入每个玩家的线索墙。"""
-        session = self._session_data(room)
-        session["discovered_clue_ids"].append(clue_id)
-
-        recipients = room["players"] if visibility == "public" else [player]
-        for recipient in recipients:
-            recipient_clue_ids = recipient.setdefault("clue_ids", [])
-            if clue_id not in recipient_clue_ids:
-                recipient_clue_ids.append(clue_id)
-
-        if visibility == "public":
-            public_clue_ids = room.setdefault("public_clue_ids", [])
-            if clue_id not in public_clue_ids:
-                public_clue_ids.append(clue_id)
 
     @staticmethod
     def _nothing_found()->dict[str,Any]:
@@ -345,72 +323,47 @@ class InvestigationService:
             return self._nothing_found()
 
         result=searchable_object.get("result",{})
-        object_id = searchable_object.get("id")
+        object_id = searchable_object.get("id") or f"{location_id}:{searchable_object.get('name', '')}"
         is_clue = result.get("type") == "clue"
         clue_id = result.get("clue_id") if is_clue else None
 
         if is_clue and not clue_id:
             raise ValueError("线索物品缺少 clue_id")
 
-        visibility = (
-            self._find_clue(room, clue_id).get("visibility", "private")
-            if clue_id
-            else None
-        )
-
         def claim(fresh_room: dict) -> bool:
+            self._require_investigation(fresh_room)
+            player = self._get_player(fresh_room, player_id)
             session = self._session_data(fresh_room)
-
-            #记下这件是本人翻过的，刷新后界面仍标成“已搜查”。
-            #它只用于展示，不参与任何线索判定，也不会传给其他玩家。
             inspected = self._player_list(session, "inspected_object_ids", player_id)
-            if object_id and object_id not in inspected:
-                inspected.append(object_id)
+            if object_id in inspected:
+                return False
+            inspected.append(object_id)
 
             if clue_id is None:
-                return False
+                return True
 
-            #每条线索只找到一次。重复点击、网络重发和两名玩家同时翻同一件
-            #物品都会走到这里，只有提交成功的那一次能记下归属。
-            if clue_id in session["discovered_clue_ids"]:
+            # 搜证按全房去重，归属仅记在本人名下。推理也可能给出同一张卡。
+            discovered = session.setdefault("discovered_clue_ids", [])
+            owned = player.setdefault("clue_ids", [])
+            if clue_id in discovered or clue_id in owned:
                 return False
-
-            self._release_clue(
-                fresh_room,
-                self._get_player(fresh_room, player_id),
-                clue_id,
-                visibility,
-            )
+            discovered.append(clue_id)
+            owned.append(clue_id)
             return True
 
         updated = self.room_repository.mutate(room_id, claim)
         if updated is None:
             raise FileNotFoundError("房间不存在")
 
-        #普通无关物品
-        if clue_id is None:
-            return {
-                "channel": "PRIVATE_MESSAGE",
-                "message": self._result_message(result),
-                "clue_id": None,
-                "already_discovered": False,
-            }
-
-        #对玩家只说“什么也没有”，只在响应里保留机器可读标记，
-        #供前端把这一行标成已被翻过。
+        # 不提示是谁搜过，也不重复返回物品的原始结果。
         if not updated[1]:
-            return {
-                "channel": "PRIVATE_MESSAGE",
-                "message": "你什么也没再找到。",
-                "clue_id": None,
-                "already_discovered": True,
-            }
+            return {**self._nothing_found(), "already_discovered": True}
 
         return {
             "channel": "PRIVATE_MESSAGE",
             "message": self._result_message(result),
             "clue_id": clue_id,
-            "visibility": visibility,
+            "visibility": "private" if clue_id else None,
             "already_discovered": False,
         }
 

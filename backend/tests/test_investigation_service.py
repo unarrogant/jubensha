@@ -1,8 +1,9 @@
-from datetime import datetime, timezone
-
 import pytest
 
+from app.application.agent.context import ContextAssembler
+from app.application.game.service import GameService
 from app.application.investigation.service import InvestigationService
+from app.infrastructure.scripts.bundle import ScriptBundleLoader
 from app.services.reasoning_service import ReasoningService
 
 
@@ -135,3 +136,80 @@ def test_reasoning_rule_rejects_wrong_stage(room, bundle):
 
     with pytest.raises(ValueError, match="not allowed"):
         service.unlock_rule("ROOM1", "PLAYER1", "rule_1", "推理")
+
+
+def test_search_is_exclusive_but_reasoning_is_independent(room):
+    room["players"] = [
+        {"id": "A", "name": "甲", "character_id": "macbeth"},
+        {"id": "B", "name": "乙", "character_id": "banquo"},
+    ]
+    repo, loader = FakeRepository(room), ScriptBundleLoader()
+    search = InvestigationService(repo, loader)
+    reasoning = ReasoningService(repo, loader)
+    context = ContextAssembler(repo, loader)
+    GameService(repo, loader).release_initial_clues("ROOM1")
+    assert room["public_clue_ids"] == ["clue_01"]
+
+    found = search.inspect_object("ROOM1", "A", "crime_scene", "fireplace ashes")
+    assert (found["clue_id"], found["visibility"]) == ("clue_10", "private")
+    assert search.list_visible_locations("ROOM1", "B")["searched_object_ids"] == []
+    for player_id in ("A", "B"):
+        retry = search.inspect_object("ROOM1", player_id, "crime_scene", "壁炉灰烬")
+        assert retry["already_discovered"] and retry["clue_id"] is None
+        assert found["message"] not in retry["message"]
+        assert search.list_visible_locations("ROOM1", player_id)["searched_object_ids"] == ["fireplace_ashes"]
+
+    rule = "rule_guard_was_poisoned"
+    assert reasoning.unlock_rule("ROOM1", "A", rule, "the guards were drugged")["clue_ids"] == ["clue_05", "clue_06"]
+    a = context.build_player_context("ROOM1", "A", "")
+    b = context.build_player_context("ROOM1", "B", "")
+    assert {c["id"]: c["visibility"] for c in a["CLUE_CONTEXT"]["player_clues"]} == {
+        "clue_01": "public", "clue_10": "private", "clue_05": "private", "clue_06": "private",
+    }
+    for key in ("player_clues", "discovered_clues"):
+        assert [c["id"] for c in b["CLUE_CONTEXT"][key]] == ["clue_01"]
+    assert found["message"] not in str(b["STATIC_CONTEXT"])
+    assert "private_message" not in b["STATIC_CONTEXT"]["UNLOCK_RULE_CONTEXT"][0]
+    public = context.build_public_context("ROOM1", "stage_changed")
+    assert [c["id"] for c in public["PUBLIC_CLUES"]] == ["clue_01"]
+
+    room["game"]["stage_id"] = "discussion"
+    assert reasoning.unlock_rule("ROOM1", "A", rule, "侍卫被下药了")["status"] == "already_triggered"
+    assert reasoning.unlock_rule("ROOM1", "B", rule, "侍卫被下药了")["clue_ids"] == ["clue_05", "clue_06"]
+    assert reasoning.unlock_rule("ROOM1", "B", rule, "guards drugged")["clue_ids"] == []
+    assert room["players"][1]["clue_ids"] == ["clue_01", "clue_05", "clue_06"]
+
+
+def test_empty_object_cannot_be_searched_twice_by_the_same_player(room, bundle):
+    room["players"].append({"id": "PLAYER2"})
+    search = InvestigationService(FakeRepository(room), FakeBundleLoader(bundle))
+    for player in room["players"]:
+        args = ("ROOM1", player["id"], "crime_scene", "酒杯")
+        assert search.inspect_object(*args)["message"] == "没有更多发现。"
+        assert search.inspect_object(*args)["already_discovered"]
+
+
+def test_each_displayed_object_maps_to_its_own_search_record():
+    loader = ScriptBundleLoader()
+    for script in loader.script_loader.list_scripts():
+        bundle = loader.load(script["id"], script["version"])
+        seen = set()
+        for location in bundle["locations"]["locations"]:
+            for obj in location.get("searchable_objects", []):
+                assert obj["id"] not in seen
+                seen.add(obj["id"])
+                for name in (obj["name"], obj.get("name_zh") or obj["name"]):
+                    assert InvestigationService._find_object(location, name) is obj
+
+
+def test_overlapping_rewards_only_notify_new_cards(room, bundle):
+    room["players"].append({"id": "PLAYER2"})
+    bundle["unlock_rules"][0].update(once=False, unlock_clues=["clue_10", "clue_5"])
+    repo, loader = FakeRepository(room), FakeBundleLoader(bundle)
+    search = InvestigationService(repo, loader)
+    reasoning = ReasoningService(repo, loader)
+    search.inspect_object("ROOM1", "PLAYER1", "crime_scene", "灰烬")
+    assert reasoning.unlock_rule("ROOM1", "PLAYER1", "rule_1", "推理")["clue_ids"] == ["clue_5"]
+    assert reasoning.unlock_rule("ROOM1", "PLAYER1", "rule_1", "再试")["status"] == "already_triggered"
+    assert reasoning.unlock_rule("ROOM1", "PLAYER2", "rule_1", "推理")["clue_ids"] == ["clue_10", "clue_5"]
+    assert room["players"][0]["clue_ids"] == ["clue_10", "clue_5"]

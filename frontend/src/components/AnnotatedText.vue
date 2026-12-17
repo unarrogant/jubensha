@@ -1,5 +1,6 @@
 <script setup>
 import { computed, ref } from "vue";
+import ParagraphTranslation from "./ParagraphTranslation.vue";
 
 const props = defineProps({
   text: {
@@ -10,6 +11,7 @@ const props = defineProps({
     type: Array,
     default: () => [],
   },
+  translations: Object,
 });
 
 const activeEntry = ref(null);
@@ -87,6 +89,7 @@ function toggleEntry(entry) {
       <template v-else>{{ part.text }}</template>
     </template>
 
+    <ParagraphTranslation :translation="translations?.[text]" />
     <span v-if="activeEntry" class="vocabulary-note" role="note">
       <span class="vocabulary-note__heading">
         <strong>{{ activeEntry.term }}</strong>

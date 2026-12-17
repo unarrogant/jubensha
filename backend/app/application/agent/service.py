@@ -1,8 +1,6 @@
-import re
+from functools import cached_property
 from time import perf_counter
 from uuid import uuid4
-
-from langgraph.checkpoint.base import BaseCheckpointSaver
 
 from app.interfaces.ports import (
     CheckpointFactoryPort,
@@ -52,16 +50,17 @@ class DMAgentService:
             idempotency_service=self.idempotency_service,
         )
 
-        self.checkpointer: BaseCheckpointSaver = checkpoint_factory.build()
+        self.checkpoint_factory = checkpoint_factory
+        self.reasoning_service = reasoning_service
 
-        self.agent_runtime = AgentRuntime(
-            checkpointer=self.checkpointer,
-            tools=self.tools,
-        )
-        # Kept as a compatibility attribute for diagnostics and old callers.
-        self.graph = self.agent_runtime.graph
+    @cached_property
+    def agent_runtime(self) -> AgentRuntime:
+        # A missing provider key or unavailable graph checkpoint must not take down the room API.
+        return AgentRuntime(checkpointer=self.checkpoint_factory.build(), tools=self.tools)
 
-        self.reasoning_service=reasoning_service
+    @property
+    def graph(self):
+        return self.agent_runtime.graph
 
     def build_context(
         self,
@@ -174,6 +173,9 @@ class DMAgentService:
         room_id: str,
         player_id: str,
         content: str,
+        *,
+        stage_started_at: str | None = None,
+        tool_deadline: float | None = None,
     ) -> DMAgentResult:
         room = self.room_repository.get(room_id)
 
@@ -194,6 +196,9 @@ class DMAgentService:
             content=content,
         )
 
+        if stage_started_at and context["GAME_STATE"].get("stage_started_at") != stage_started_at:
+            raise ValueError("提问时的阶段已结束")
+
         # v2 skips checkpoints created by the old tool schema, which could
         # contain an assistant tool call without its matching ToolMessage.
         thread_id = f"{room_id}:{player_id}:{self.AGENT_THREAD_VERSION}"
@@ -205,6 +210,7 @@ class DMAgentService:
             thread_id=thread_id,
             request_id=uuid4().hex,
             player_message=content,
+            tool_deadline=tool_deadline,
             context=context,
         )
         started_at = perf_counter()
@@ -296,43 +302,6 @@ class DMAgentService:
     def _polish_ending_content(content: str) -> str:
         # Deprecated internal entry point; keep old callers on the new renderer.
         return ResponseRenderer().render_ending(content)
-
-        """Keep the public ending as one readable host narration.
-
-        The model is instructed to write prose, but a small normalization step
-        prevents occasional Markdown headings or list markers from leaking into
-        the player-facing chat.
-        """
-        if not isinstance(content, str):
-            return ""
-
-        polished_lines = []
-        for raw_line in content.replace("\r\n", "\n").split("\n"):
-            line = raw_line.strip()
-            if not line:
-                continue
-
-            plain_line = line.strip("* ")
-            if plain_line.rstrip("：:") in {
-                "完整真相",
-                "角色命运",
-                "本局结局",
-                "案件真相与结局",
-            }:
-                continue
-
-            line = re.sub(r"^\s*(?:[-*•]\s+|\d+[.)、]\s+)", "", line)
-            line = re.sub(r"\*{1,3}([^*]+)\*{1,3}", r"\1", line)
-            line = re.sub(
-                r"</?(?:ds_system|ds_tool_call|tool_call)[^>]*>",
-                "",
-                line,
-                flags=re.IGNORECASE,
-            )
-            line = line.replace("```", "").strip()
-            polished_lines.append(line.strip())
-
-        return "".join(polished_lines).strip()
 
     def handle_public_event(
         self,
@@ -437,8 +406,6 @@ class DMAgentService:
         content = agent_result.response
         if stage_id == "ending":
             content = self.response_renderer.render_ending(content)
-            if not content:
-                content = "The final truth is ready to be revealed, along with the fate of every character."
         else:
             content = self.response_renderer.render_player_response(content)
         return DMAgentResult(

@@ -1,49 +1,40 @@
-import logging
-
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
-from pydantic import ValidationError
-from starlette.concurrency import run_in_threadpool
 
-from app.api.routes.rooms import (
-    broadcast_lobby,
-    build_player_list,
-    build_room_public,
+from app.config import get_turn_config
+from app.application.game.stage_poll import valid_player_token
+from app.services.turn import create_turn_credentials
+
+from app.api.room.chat import question_pending, submit_question
+from app.api.room.runtime import room_repository, room_sync
+from app.api.room.lifecycle import (
     cancel_empty_room_cleanup,
     cancel_waiting_player_cleanup,
-    dm_agent_service,
-    message_service,
-    push_private_message,
-    push_public_message,
-    room_repository,
-    schedule_empty_room_cleanup,
     schedule_waiting_player_cleanup,
 )
 from app.infrastructure.realtime.manager import connection_manager
-from app.schemas.message import PlayerPrivateMessageCreate
 
-router=APIRouter()
-logger=logging.getLogger(__name__)
+router = APIRouter()
+
 
 @router.websocket("/{room_id}/ws")
-async def room_websocket(
-    websocket:WebSocket,
-    room_id:str,
-    player_id:str
-):
-    room=room_repository.get(room_id)
+async def room_websocket(websocket: WebSocket, room_id: str, player_id: str):
+    room = room_repository.get(room_id)
 
     if room is None:
         await websocket.close(code=1008)
         return
 
-    player=None
+    player = None
 
-    for item in room.get("players",[]):
-        if item.get("id")==player_id:
-            player=item
+    for item in room.get("players", []):
+        if item.get("id") == player_id:
+            player = item
             break
 
-    if player is None:
+    # 浏览器通过握手头传递凭证，避免写入 URL 和访问日志。只回显协议名。
+    protocols = websocket.scope.get("subprotocols", [])
+    token = next((p.removeprefix("player.") for p in protocols if p.startswith("player.")), "")
+    if player is None or "room" not in protocols or not valid_player_token(room, player_id, token):
         await websocket.close(code=1008)
         return
 
@@ -51,71 +42,77 @@ async def room_websocket(
         room_id,
         player_id,
         websocket,
+        subprotocol="room",
     )
     cancel_empty_room_cleanup(room_id)
     cancel_waiting_player_cleanup(room_id, player_id)
 
     try:
-        await websocket.send_json({
-            "type": "CONNECTED",
-            "room_id": room_id,
-            "player_id": player_id,
-        })
-
-        await websocket.send_json({
-            "type":"LOBBY_UPDATED",
-            "room":build_room_public(room),
-            "players":build_player_list(room),
-        })
-
-        public_messages = room.get(
-            "messages",
-            [],
+        await websocket.send_json(
+            {
+                "type": "CONNECTED",
+                "room_id": room_id,
+                "player_id": player_id,
+            }
         )
 
-        private_messages = player.get(
-            "private_messages",
-            [],
-        )
+        turn_config = get_turn_config()
+        if turn_config:
+            credentials = create_turn_credentials(
+                secret=turn_config["secret"],
+                player_id=player_id,
+                ttl_seconds=turn_config["ttl_seconds"],
+            )
+            await websocket.send_json(
+                {
+                    "type": "TURN_CREDENTIALS",
+                    "urls": turn_config["urls"],
+                    **credentials,
+                }
+            )
 
-        history = sorted(
-            [
-                *public_messages,
-                *private_messages,
-            ],
-            key=lambda message: message.get(
-                "created_at",
-                "",
-            ),
+        # Re-read after registering the socket so a change during the handshake is not lost.
+        room = room_repository.get(room_id)
+        player = next((p for p in (room or {}).get("players", []) if p["id"] == player_id), None)
+        if not player or not valid_player_token(room, player_id, token):
+            await websocket.close(code=1008)
+            return
+        try:
+            snapshot = room_sync.snapshot(room, player)
+        except (ValueError, FileNotFoundError):
+            await websocket.send_json(
+                {"type": "ERROR", "message": "暂时无法加载本局角色或剧本资料。"}
+            )
+            await websocket.close(code=1011)
+            return
+        snapshot["question_pending"] = question_pending(room, player_id)
+        await websocket.send_json(
+            {
+                "type": "LOBBY_UPDATED" if room["status"] == "waiting" else "ROOM_SYNC",
+                **snapshot,
+            }
         )
-
-        await websocket.send_json({
-            "type": "CHAT_HISTORY",
-            "messages": history,
-        })
 
         connected_player_ids = [
-            item
-            for item in connection_manager.get_player_ids(room_id)
-            if item != player_id
+            item for item in connection_manager.get_player_ids(room_id) if item != player_id
         ]
 
-        await websocket.send_json({
-            "type": "VOICE_PEERS",
-            "player_ids": connected_player_ids,
-            "players": [
-                {
-                    "id": connected_player["id"],
-                    "name": connected_player["name"],
-                    "muted": connected_player.get("voice_muted", True),
-                }
-                for connected_player in room.get("players", [])
-                if connected_player["id"] in connected_player_ids
-            ],
-        })
+        await websocket.send_json(
+            {
+                "type": "VOICE_PEERS",
+                "player_ids": connected_player_ids,
+                "players": [
+                    {
+                        "id": connected_player["id"],
+                        "name": connected_player["name"],
+                        "muted": connection_manager.is_muted(room_id, connected_player["id"]),
+                    }
+                    for connected_player in room.get("players", [])
+                    if connected_player["id"] in connected_player_ids
+                ],
+            }
+        )
 
-        player["voice_muted"] = True
-        room_repository.save(room_id)
         await connection_manager.broadcast_room(
             room_id=room_id,
             event={
@@ -128,24 +125,27 @@ async def room_websocket(
         )
 
         while True:
-            data=await websocket.receive_json()
+            data = await websocket.receive_json()
 
             if data.get("type") == "PING":
-                await websocket.send_json({
-                    "type": "PONG",
-                })
+                await websocket.send_json(
+                    {
+                        "type": "PONG",
+                    }
+                )
             elif data.get("type") == "VOICE_STATE":
                 muted = data.get("muted")
 
                 if not isinstance(muted, bool):
-                    await websocket.send_json({
-                        "type": "ERROR",
-                        "message": "语音状态缺少 muted 布尔值",
-                    })
+                    await websocket.send_json(
+                        {
+                            "type": "ERROR",
+                            "message": "语音状态缺少 muted 布尔值",
+                        }
+                    )
                     continue
 
-                player["voice_muted"] = muted
-                room_repository.save(room_id)
+                connection_manager.set_muted(room_id, player_id, muted)
                 await connection_manager.broadcast_room(
                     room_id=room_id,
                     event={
@@ -163,22 +163,25 @@ async def room_websocket(
                 target_player_id = data.get("target_player_id")
 
                 if not target_player_id or target_player_id == player_id:
-                    await websocket.send_json({
-                        "type": "ERROR",
-                        "message": "WebRTC 信令缺少有效目标玩家",
-                    })
+                    await websocket.send_json(
+                        {
+                            "type": "ERROR",
+                            "message": "WebRTC 信令缺少有效目标玩家",
+                        }
+                    )
                     continue
 
                 target_exists = any(
-                    item.get("id") == target_player_id
-                    for item in room.get("players", [])
+                    item.get("id") == target_player_id for item in room.get("players", [])
                 )
 
                 if not target_exists:
-                    await websocket.send_json({
-                        "type": "ERROR",
-                        "message": "目标玩家不在房间内",
-                    })
+                    await websocket.send_json(
+                        {
+                            "type": "ERROR",
+                            "message": "目标玩家不在房间内",
+                        }
+                    )
                     continue
 
                 await connection_manager.send_to_player(
@@ -192,97 +195,15 @@ async def room_websocket(
                         "candidate": data.get("candidate"),
                     },
                 )
-            elif data.get("type")=="PLAYER_PRIVATE_MESSAGE":
-                try:
-                    message_data=PlayerPrivateMessageCreate(
-                        player_id=player_id,
-                        content=data.get("content",""),
-                    )
-
-                    if not message_service.is_player_message(message_data.content):
-                        await push_private_message(
-                            room_id=room_id,
-                            player_id=player_id,
-                            content=(
-                                "消息不能为空，请输入你想询问主持人的内容。"
-                            ),
-                            clue_ids=[],
-                        )
-                        continue
-
-                    player_message=message_service.send_player_message(
-                        room_id=room_id,
-                        player_id=message_data.player_id,
-                        content=message_data.content,
-                    )
-                    room_repository.record_event(
-                        room_id,
-                        "PLAYER_MESSAGE",
-                        actor_player_id=player_id,
-                        payload={
-                            "message_id": player_message.get("id"),
-                            "content": message_data.content,
-                            "channel": "PRIVATE_MESSAGE",
-                        },
-                    )
-                    await connection_manager.send_to_player(
-                        room_id=room_id,
-                        player_id=player_id,
-                        event={
-                            "type": "CHAT_MESSAGE",
-                            "message": player_message,
-                        },
-                    )
-
-                    agent_result = await run_in_threadpool(
-                        dm_agent_service.handle_player_message,
-                        room_id=room_id,
-                        player_id=player_id,
-                        content=message_data.content,
-                    )
-
-                   
-                    await push_private_message(
-                        room_id=room_id,
-                        player_id=player_id,
-                        content=agent_result.content,
-                        clue_ids=agent_result.clue_ids,
-                    )
-                    
-
-                except ValidationError:
-                    await websocket.send_json({
-                        "type": "ERROR",
-                        "message": "消息内容不能为空，且不能超过 1000 个字符",
-                    })
-                    continue
-
-                except (FileNotFoundError, ValueError) as error:
-                    await websocket.send_json({
-                        "type": "ERROR",
-                        "message": str(error),
-                    })
-                    continue
-
-                except Exception:
-                    logger.exception(
-                        "DM failed to answer player %s in room %s",
-                        player_id,
-                        room_id,
-                    )
-                    await websocket.send_json({
-                        "type": "ERROR",
-                        "message": "主持人暂时无法回复，请稍后再试。",
-                    })
-                    continue
-
-                
-
+            elif data.get("type") == "PLAYER_PRIVATE_MESSAGE":
+                await submit_question(room_id, player_id, data.get("content", ""))
             else:
-                await websocket.send_json({
-                    "type": "ERROR",
-                    "message": "不支持的消息类型",
-                })
+                await websocket.send_json(
+                    {
+                        "type": "ERROR",
+                        "message": "不支持的消息类型",
+                    }
+                )
 
     except WebSocketDisconnect:
         pass
@@ -294,23 +215,17 @@ async def room_websocket(
             websocket,
         )
 
-        if player_disconnected:
+        if player_disconnected and connection_manager.get_player_ids(room_id):
             current_room = room_repository.get(room_id)
             if current_room and current_room.get("status") == "waiting":
                 schedule_waiting_player_cleanup(room_id, player_id)
-                return
-
-            player["voice_muted"] = True
-            room_repository.save(room_id)
-            await connection_manager.broadcast_room(
-                room_id=room_id,
-                event={
-                    "type": "VOICE_PEER_LEFT",
-                    "player_id": player_id,
-                    "player_name": player["name"],
-                },
-                exclude_player_id=player_id,
-            )
-
-        if not connection_manager.get_player_ids(room_id):
-            schedule_empty_room_cleanup(room_id)
+            else:
+                await connection_manager.broadcast_room(
+                    room_id=room_id,
+                    event={
+                        "type": "VOICE_PEER_LEFT",
+                        "player_id": player_id,
+                        "player_name": (player or {}).get("name", ""),
+                    },
+                    exclude_player_id=player_id,
+                )

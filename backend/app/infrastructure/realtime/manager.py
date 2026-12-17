@@ -1,10 +1,20 @@
+from collections.abc import Callable
+
 from fastapi import WebSocket, WebSocketDisconnect
 
 from app.interfaces.ports import EventPublisherPort
 
 
 class ConnectionManager(EventPublisherPort):
+    def is_muted(self, room_id: str, player_id: str) -> bool:
+        return self._muted.get((room_id, player_id), True)
+
+    def set_muted(self, room_id: str, player_id: str, muted: bool) -> None:
+        self._muted[room_id, player_id] = muted
+
     def __init__(self):
+        self._muted: dict[tuple[str, str], bool] = {}
+        self.on_room_empty: Callable[[str], None] | None = None
         self.connections:dict[
             str,
             dict[str,list[WebSocket]],
@@ -15,8 +25,9 @@ class ConnectionManager(EventPublisherPort):
         room_id: str,
         player_id: str,
         websocket: WebSocket,
+        subprotocol: str | None = None,
     )->None:
-        await websocket.accept()
+        await websocket.accept(subprotocol=subprotocol)
 
         room_connections=self.connections.setdefault(
             room_id,
@@ -51,9 +62,12 @@ class ConnectionManager(EventPublisherPort):
 
         if not player_connections:
             room_connections.pop(player_id)
+            self._muted.pop((room_id, player_id), None)
 
         if not room_connections:
             self.connections.pop(room_id)
+            if self.on_room_empty is not None:
+                self.on_room_empty(room_id)
 
         return not player_connections
 
@@ -61,7 +75,8 @@ class ConnectionManager(EventPublisherPort):
         return list(self.connections.get(room_id, {}).keys())
 
     def remove_room(self, room_id: str) -> None:
-        self.connections.pop(room_id, None)
+        for player_id in self.connections.pop(room_id, {}):
+            self._muted.pop((room_id, player_id), None)
 
     def is_connected(self, room_id: str, player_id: str) -> bool:
         return bool(

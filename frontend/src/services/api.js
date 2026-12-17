@@ -1,3 +1,5 @@
+import { playerToken } from "./session";
+
 const API_BASE_URL =
   // Use the dev-server/Nginx proxy by default so browser requests stay same-origin.
   // Set VITE_API_BASE_URL only when the API is hosted on a separate origin.
@@ -35,8 +37,16 @@ export function adminLogin(username, password) {
   });
 }
 
-export function getAdminRooms(token) {
-  return request("/admin/rooms", {
+export function getAdminRooms(token, { status = "all", limit = 50 } = {}) {
+  const query = new URLSearchParams({ limit: String(limit) });
+  if (status && status !== "all") query.set("status", status);
+  return request(`/admin/rooms?${query}`, {
+    headers: adminHeaders(token),
+  });
+}
+
+export function getAdminOverview(token) {
+  return request("/admin/overview", {
     headers: adminHeaders(token),
   });
 }
@@ -71,6 +81,7 @@ export const getRoomPlayers = (roomId) =>
 
 export function startRoom(roomId, hostPlayerId) {
   return request(`/rooms/${encodeURIComponent(roomId)}/start`, {
+    headers: playerHeaders(roomId, hostPlayerId),
     method: "POST",
     body: JSON.stringify({ host_player_id: hostPlayerId }),
   });
@@ -78,25 +89,57 @@ export function startRoom(roomId, hostPlayerId) {
 
 export function exitRoom(roomId, playerId) {
   return request(`/rooms/${encodeURIComponent(roomId)}/exit`, {
+    headers: playerHeaders(roomId, playerId),
     method: "POST",
     body: JSON.stringify({ player_id: playerId }),
   });
 }
 
+function playerHeaders(roomId, playerId) {
+  return { "X-Player-Token": playerToken(roomId, playerId) };
+}
+
 export const getMyCharacter = (roomId, playerId) =>
-  request(`/rooms/${encodeURIComponent(roomId)}/players/${encodeURIComponent(playerId)}/character`);
+  request(`/rooms/${encodeURIComponent(roomId)}/players/${encodeURIComponent(playerId)}/character`,
+    { headers: playerHeaders(roomId, playerId) });
 export const getGameState = (roomId) =>
   request(`/rooms/${encodeURIComponent(roomId)}/state`);
+export function getRoomSync(roomId, playerId, since = "") {
+  const path = `/rooms/${encodeURIComponent(roomId)}/players/${encodeURIComponent(playerId)}/sync`;
+  return request(`${path}?${new URLSearchParams({ since })}`, {
+    headers: playerHeaders(roomId, playerId), cache: "no-store", signal: AbortSignal.timeout(10000),
+  });
+}
+
+export function getEnglishExpression(roomId, playerId, { mode, text, level }) {
+  return request(`/rooms/${encodeURIComponent(roomId)}/players/${encodeURIComponent(playerId)}/expression`, {
+    headers: playerHeaders(roomId, playerId),
+    method: "POST",
+    body: JSON.stringify({ mode, text, level }),
+    signal: AbortSignal.timeout(25000),
+  });
+}
+const cluePath = (roomId, playerId) =>
+  `/rooms/${encodeURIComponent(roomId)}/players/${encodeURIComponent(playerId)}/clues`;
+
 export const getMyClues = (roomId, playerId) =>
-  request(`/rooms/${encodeURIComponent(roomId)}/players/${encodeURIComponent(playerId)}/clues`);
+  request(cluePath(roomId, playerId), { headers: playerHeaders(roomId, playerId) });
+
+export async function getClueImage(roomId, playerId, clueId) {
+  const path = `${cluePath(roomId, playerId)}/${encodeURIComponent(clueId)}/image`;
+  const response = await fetch(`${API_BASE_URL}${path}`, { headers: playerHeaders(roomId, playerId) });
+  return response.ok ? response.blob() : null;
+}
 
 export const getInvestigationLocations = (roomId, playerId) =>
   request(
     `/rooms/${encodeURIComponent(roomId)}/investigation/locations?${new URLSearchParams({ player_id: playerId })}`,
+    { headers: playerHeaders(roomId, playerId) },
   );
 
 export function enterInvestigationLocation(roomId, playerId, locationId) {
   return request(`/rooms/${encodeURIComponent(roomId)}/investigation/enter`, {
+    headers: playerHeaders(roomId, playerId),
     method: "POST",
     body: JSON.stringify({ player_id: playerId, location_id: locationId }),
   });
@@ -104,6 +147,7 @@ export function enterInvestigationLocation(roomId, playerId, locationId) {
 
 export function inspectInvestigationObject(roomId, playerId, locationId, objectText) {
   return request(`/rooms/${encodeURIComponent(roomId)}/investigation/inspect`, {
+    headers: playerHeaders(roomId, playerId),
     method: "POST",
     body: JSON.stringify({
       player_id: playerId,
@@ -113,13 +157,29 @@ export function inspectInvestigationObject(roomId, playerId, locationId, objectT
   });
 }
 export const getMessages = (roomId, playerId) =>
-  request(`/rooms/${encodeURIComponent(roomId)}/messages?${new URLSearchParams({ player_id: playerId })}`);
+  request(`/rooms/${encodeURIComponent(roomId)}/messages?${new URLSearchParams({ player_id: playerId })}`,
+    { headers: playerHeaders(roomId, playerId) });
 
 export const getVoteStatus = (roomId, playerId) =>
-  request(`/rooms/${encodeURIComponent(roomId)}/vote?${new URLSearchParams({ player_id: playerId })}`);
+  request(`/rooms/${encodeURIComponent(roomId)}/vote?${new URLSearchParams({ player_id: playerId })}`,
+    { headers: playerHeaders(roomId, playerId) });
+
+export function submitStagePoll(session, game, action) {
+  return request(`/rooms/${encodeURIComponent(session.roomId)}/stage-poll`, {
+    method: "POST",
+    body: JSON.stringify({
+      player_id: session.playerId,
+      token: session.stageVoteToken,
+      stage_started_at: game.stage_started_at,
+      poll_id: game.stage_poll?.id ?? null,
+      action,
+    }),
+  });
+}
 
 export function castVote(roomId, playerId, suspectId) {
   return request(`/rooms/${encodeURIComponent(roomId)}/vote`, {
+    headers: playerHeaders(roomId, playerId),
     method: "POST",
     body: JSON.stringify({
       player_id: playerId,
@@ -167,10 +227,12 @@ export function deleteAdminRoom(roomId, token) {
 }
 
 export const getPeerReviewStatus = (roomId, playerId) =>
-  request(`/rooms/${encodeURIComponent(roomId)}/peer-review?${new URLSearchParams({ player_id: playerId })}`);
+  request(`/rooms/${encodeURIComponent(roomId)}/peer-review?${new URLSearchParams({ player_id: playerId })}`,
+    { headers: playerHeaders(roomId, playerId) });
 
 export function submitPeerReview(roomId, playerId, bestSpeakerId, bestReasonerId) {
   return request(`/rooms/${encodeURIComponent(roomId)}/peer-review`, {
+    headers: playerHeaders(roomId, playerId),
     method: "POST",
     body: JSON.stringify({
       player_id: playerId,

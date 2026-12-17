@@ -4,6 +4,7 @@ import {
   deleteAdminRoom,
   exportAdminRoom,
   getAdminAgentAudit,
+  getAdminOverview,
   getAdminPlayerHistory,
   getAdminRoom,
   getAdminRoomSummary,
@@ -137,6 +138,8 @@ export const useAdminStore = defineStore("admin", () => {
   const audits = ref({});
   const histories = ref({});
   const detailFailedIds = ref([]);
+  const activeStatus = ref("all");
+  const overview = ref({ total_rooms: 0, status_counts: {}, script_counts: [] });
 
   // 已抓过的房间先按签名缓存，轮询只重取真正变了的那几间。
   const signatures = new Map();
@@ -146,8 +149,9 @@ export const useAdminStore = defineStore("admin", () => {
   );
   const loadedIds = computed(() => new Set(rooms.value.map((room) => room.id)));
   const scriptCount = computed(
-    () => new Set(rooms.value.map((room) => room.scriptId).filter(Boolean)).size,
+    () => overview.value.script_counts?.length || 0,
   );
+  const roomTotal = computed(() => overview.value.total_rooms ?? rooms.value.length);
   const runCount = computed(() => rooms.value.reduce((sum, room) => sum + room.runs.length, 0));
 
   function fail(error_) {
@@ -164,7 +168,12 @@ export const useAdminStore = defineStore("admin", () => {
 
   async function loadRooms() {
     const token = localStorage.getItem(TOKEN_KEY) || "";
-    const list = await getAdminRooms(token);
+    const [page, overviewPayload] = await Promise.all([
+      getAdminRooms(token, { status: activeStatus.value, limit: 50 }),
+      getAdminOverview(token),
+    ]);
+    overview.value = overviewPayload || { total_rooms: 0, status_counts: {}, script_counts: [] };
+    const list = Array.isArray(page) ? page : (page.items || []);
     const changed = [];
     const dropped = [];
 
@@ -198,7 +207,11 @@ export const useAdminStore = defineStore("admin", () => {
     return normalizeRoom(entry, summary, detail || {});
   }
 
-  async function load({ force = false } = {}) {
+  async function load({ force = false, status } = {}) {
+    if (status !== undefined && status !== activeStatus.value) {
+      activeStatus.value = status || "all";
+      force = true;
+    }
     if (force) signatures.clear();
     loading.value = !rooms.value.length;
     refreshing.value = !!rooms.value.length;
@@ -300,7 +313,7 @@ export const useAdminStore = defineStore("admin", () => {
   return {
     rooms, loading, refreshing, error, authFailed, snapshotAt,
     selectedId, selectedRoom, audits, histories, detailFailedIds,
-    scriptCount, runCount,
+    activeStatus, overview, roomTotal, scriptCount, runCount,
     load, loadAudit, loadPlayerHistory, select,
     removeRoom, downloadExport, auditEntries,
   };

@@ -44,6 +44,24 @@ def get_storage_config() -> dict[str, str]:
     }
 
 
+def get_turn_config() -> dict[str, object] | None:
+    """Return TURN REST API settings when TURN is configured."""
+    secret = os.getenv("TURN_SHARED_SECRET", "").strip()
+    urls = [
+        url.strip()
+        for url in os.getenv("TURN_URLS", "").split(",")
+        if url.strip()
+    ]
+    if not secret or not urls:
+        return None
+
+    return {
+        "secret": secret,
+        "urls": urls,
+        "ttl_seconds": max(300, _int("TURN_CREDENTIAL_TTL_SECONDS", 43200)),
+    }
+
+
 def _int(name: str, default: int) -> int:
     try:
         return int(os.getenv(name, "").strip() or default)

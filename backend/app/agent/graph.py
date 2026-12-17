@@ -1,7 +1,7 @@
 import json
 import re
 
-from langchain_core.messages import HumanMessage, SystemMessage
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langchain_openai import ChatOpenAI
 from langgraph.graph import END, START, StateGraph
 from langgraph.prebuilt import ToolNode
@@ -36,14 +36,15 @@ def build_dm_graph(checkpointer=None, tools=None):
     tools = tools or []
     config = get_deepseek_config()
 
-    llm = ChatOpenAI(
-        api_key=config["api_key"],
-        base_url=config["base_url"],
-        model=config["model"],
-        temperature=0,
-        timeout=60,
-        max_retries=1,
+    settings = dict(
+        api_key=config["api_key"], base_url=config["base_url"], temperature=0,
+        timeout=15, max_retries=0,
     )
+    if config.get("thinking") in {"enabled", "disabled"}:
+        settings["extra_body"] = {"thinking": {"type": config["thinking"]}}
+    llm = ChatOpenAI(model=config["model"], **settings)
+    public_model = config.get("public_model") or config["model"]
+    public_llm = llm if public_model == config["model"] else ChatOpenAI(model=public_model, **settings)
 
     tool_llm = llm.bind_tools(tools)
 
@@ -178,6 +179,10 @@ def build_dm_graph(checkpointer=None, tools=None):
             "\n所有面向玩家的主持人回复必须使用自然、流畅的中文。"
             "不要输出英文主持词、JSON、工具调用标记或内部字段名。"
             "保持沉浸、克制、清晰的叙述语气。"
+            "搜证线索全房只发给首位发现者，每人每件物品只能搜一次。"
+            "推理由每位玩家独立解锁，每人每条规则只能成功一次。"
+            "玩家指定搜查物品时调用 inspect_object，推理满足条件时调用 unlock_reasoning_rule。"
+            "只可引用当前可见线索和本次工具返回的结果，不能透露其他玩家的行动或私密线索。"
         )
 
         full_messages = list(state.get("messages", []))
@@ -286,7 +291,7 @@ def build_dm_graph(checkpointer=None, tools=None):
                 ),
             ]
 
-        elif getattr(messages[-1], "type", "") == "tool":
+        elif state.get("tool_called_this_turn"):
             # 工具只返回事实和内部状态；必须再让模型把结果改写成主持人口吻。
             messages.append(
                 HumanMessage(
@@ -305,37 +310,20 @@ def build_dm_graph(checkpointer=None, tools=None):
                 )
             )
 
-        after_tool_result = bool(
-            len(messages) >= 2
-            and getattr(messages[-2], "type", "") == "tool"
-            and getattr(messages[-1], "type", "") == "human"
-        )
-        response = (
-            llm.invoke(messages)
-            if is_public_event or after_tool_result
-            else tool_llm.invoke(messages)
-        )
+        after_tool_result = state.get("tool_called_this_turn", False)
+        if after_tool_result:
+            try:
+                response = llm.invoke(messages)
+            except Exception:
+                # The action already succeeded. Render its trusted result without replaying it.
+                response = AIMessage(content="")
+        else:
+            response = (public_llm if is_public_event else tool_llm).invoke(messages)
 
-        if not state.get("messages"):
-            return {
-                "messages": [
-                    *messages,
-                    response,
-                ],
-                "agent_action": (
-                    "tool_call"
-                    if getattr(response, "tool_calls", None)
-                    else "respond"
-                ),
-            }
-
+        # LangGraph appends these to the checkpoint. Keep every question exactly once.
         return {
-            "messages": [response],
-            "agent_action": (
-                "tool_call"
-                if getattr(response, "tool_calls", None)
-                else "respond"
-            ),
+            "messages": [response] if after_tool_result else [messages[-1], response],
+            "agent_action": "tool_call" if getattr(response, "tool_calls", None) else "respond",
         }
 
     def route_after_decision(state: DMState) -> str:
@@ -477,6 +465,8 @@ def build_dm_graph(checkpointer=None, tools=None):
             response_content = str(response_content)
 
         if not response_content.strip():
+            if state.get("request_type") == "public_event" or not state.get("tool_called_this_turn"):
+                raise ValueError("agent_protocol_error: empty model response")
             if tool_result.get("status") == "already_triggered":
                 response_content = (
                     "你的思路已经触及过这条线索，但眼下没有新的发现。"

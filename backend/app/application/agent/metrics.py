@@ -24,50 +24,48 @@ class AgentMetrics:
         output_tokens: int = 0,
         error_code: str | None = None,
     ) -> None:
-        room = self.room_repository.get(room_id)
-        if room is None:
-            return
+        def update(room):
+            metrics = room.setdefault("agent_metrics", {})
+            metrics.setdefault("run_count", 0)
+            metrics.setdefault("success_count", 0)
+            metrics.setdefault("failure_count", 0)
+            metrics.setdefault("recovered_count", 0)
+            metrics.setdefault("total_latency_ms", 0.0)
+            metrics.setdefault("tool_success_count", 0)
+            metrics.setdefault("tool_rejected_count", 0)
+            metrics.setdefault("tool_duplicate_count", 0)
+            metrics.setdefault("clue_release_count", 0)
+            metrics.setdefault("input_tokens", 0)
+            metrics.setdefault("output_tokens", 0)
 
-        metrics = room.setdefault("agent_metrics", {})
-        metrics.setdefault("run_count", 0)
-        metrics.setdefault("success_count", 0)
-        metrics.setdefault("failure_count", 0)
-        metrics.setdefault("recovered_count", 0)
-        metrics.setdefault("total_latency_ms", 0.0)
-        metrics.setdefault("tool_success_count", 0)
-        metrics.setdefault("tool_rejected_count", 0)
-        metrics.setdefault("tool_duplicate_count", 0)
-        metrics.setdefault("clue_release_count", 0)
-        metrics.setdefault("input_tokens", 0)
-        metrics.setdefault("output_tokens", 0)
+            metrics["run_count"] += 1
+            metrics["total_latency_ms"] += round(max(0.0, elapsed_ms), 2)
+            if status == "success":
+                metrics["success_count"] += 1
+            else:
+                metrics["failure_count"] += 1
+            if recovered:
+                metrics["recovered_count"] += 1
+            if status != "success" and error_code:
+                error_counts = metrics.setdefault("error_counts", {})
+                error_counts[error_code] = error_counts.get(error_code, 0) + 1
 
-        metrics["run_count"] += 1
-        metrics["total_latency_ms"] += round(max(0.0, elapsed_ms), 2)
-        if status == "success":
-            metrics["success_count"] += 1
-        else:
-            metrics["failure_count"] += 1
-        if recovered:
-            metrics["recovered_count"] += 1
-        if status != "success" and error_code:
-            error_counts = metrics.setdefault("error_counts", {})
-            error_counts[error_code] = error_counts.get(error_code, 0) + 1
+            if tool_status in {"success", "completed"}:
+                metrics["tool_success_count"] += 1
+            elif tool_status in {"forbidden", "invalid_argument", "error"}:
+                metrics["tool_rejected_count"] += 1
+            elif tool_status == "already_triggered":
+                metrics["tool_duplicate_count"] += 1
 
-        if tool_status in {"success", "completed"}:
-            metrics["tool_success_count"] += 1
-        elif tool_status in {"forbidden", "invalid_argument", "error"}:
-            metrics["tool_rejected_count"] += 1
-        elif tool_status == "already_triggered":
-            metrics["tool_duplicate_count"] += 1
+            metrics["clue_release_count"] += max(0, clue_count)
+            metrics["input_tokens"] += max(0, input_tokens)
+            metrics["output_tokens"] += max(0, output_tokens)
+            metrics["avg_latency_ms"] = round(
+                metrics["total_latency_ms"] / metrics["run_count"],
+                2,
+            )
 
-        metrics["clue_release_count"] += max(0, clue_count)
-        metrics["input_tokens"] += max(0, input_tokens)
-        metrics["output_tokens"] += max(0, output_tokens)
-        metrics["avg_latency_ms"] = round(
-            metrics["total_latency_ms"] / metrics["run_count"],
-            2,
-        )
-        self.room_repository.save(room_id)
+        self.room_repository.mutate(room_id, update)
 
     @staticmethod
     def token_usage(result: dict[str, Any]) -> tuple[int, int]:

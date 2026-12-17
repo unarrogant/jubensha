@@ -88,6 +88,17 @@ export class WebRTCVoiceClient {
     }
   }
 
+  setTurnCredentials({ urls, username, credential }) {
+    const turnUrls = Array.isArray(urls) ? urls : [urls];
+    this.iceServers = [
+      ...this.iceServers.filter((server) => {
+        const serverUrls = Array.isArray(server.urls) ? server.urls : [server.urls];
+        return !serverUrls.some((url) => String(url).startsWith("turn:"));
+      }),
+      { urls: turnUrls, username, credential },
+    ];
+  }
+
   shouldInitiate(remotePlayerId) {
     return String(this.playerId) < String(remotePlayerId);
   }

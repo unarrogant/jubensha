@@ -1,4 +1,5 @@
-from typing import Annotated, Any, Callable
+from time import monotonic
+from typing import Annotated
 
 from langgraph.prebuilt import InjectedState
 from langchain_core.tools import tool
@@ -16,30 +17,31 @@ from app.domain.agent.policy import PolicyService
 from app.services.reasoning_service import ReasoningService
 from app.application.agent.tool_executor import ToolExecutor
 
-def _execute_idempotent(
-    state: DMState,
-    tool_name: str,
-    arguments: dict[str, Any],
-    operation: Callable[[], dict[str, Any]],
-    tool_executor: ToolExecutor,
-) -> dict:
-    return tool_executor.execute(
-        state,
-        tool_name,
-        arguments,
-        operation,
-    )
-
 
 def build_dm_tools(
     room_repository: RoomRepositoryPort,
     investigation_service: InvestigationService,
-    reasoning_service:ReasoningService,
+    reasoning_service: ReasoningService,
     idempotency_service: IdempotencyPort,
     policy_service: PolicyService | None = None,
 ):
     policy_service = policy_service or PolicyService()
     tool_executor = ToolExecutor(policy_service, idempotency_service)
+
+    def execute_current(state, name, args, operation):
+        def checked_operation():
+            # Cancelling asyncio.to_thread cannot interrupt the provider's running thread.
+            room = room_repository.get(state["room_id"])
+            deadline = state.get("tool_deadline")
+            if deadline is not None and monotonic() >= deadline:
+                raise TimeoutError("本次提问已超时")
+            started = state.get("context", {}).get("GAME_STATE", {}).get("stage_started_at")
+            if not room or room.get("game", {}).get("stage_started_at") != started:
+                raise ValueError("提问时的阶段已结束")
+            return operation()
+
+        return tool_executor.execute(state, name, args, checked_operation)
+
     # Let LangChain infer the schema from the function signature.  InjectedState
     # is intentionally hidden from the model and populated by ToolNode.
     @tool(args_schema=EmptyToolArgs)
@@ -66,7 +68,7 @@ def build_dm_tools(
                 },
             },
         )
-    
+
     @tool(args_schema=EnterLocationArgs)
     def enter_location(
         location_id: str,
@@ -81,7 +83,7 @@ def build_dm_tools(
         if not player_id:
             raise ValueError("公共事件不能执行玩家搜证")
 
-        return _execute_idempotent(
+        return execute_current(
             state,
             "enter_location",
             {"location_id": location_id},
@@ -90,7 +92,6 @@ def build_dm_tools(
                 player_id=player_id,
                 location_id=location_id,
             ),
-            tool_executor=tool_executor,
         )
 
     @tool(args_schema=InspectObjectArgs)
@@ -108,7 +109,7 @@ def build_dm_tools(
         if not player_id:
             raise ValueError("公共事件不能执行玩家搜证")
 
-        return _execute_idempotent(
+        return execute_current(
             state,
             "inspect_object",
             {"location_id": location_id, "object_text": object_text},
@@ -118,7 +119,6 @@ def build_dm_tools(
                 location_id=location_id,
                 object_text=object_text,
             ),
-            tool_executor=tool_executor,
         )
 
     @tool(args_schema=UnlockReasoningArgs)
@@ -136,7 +136,7 @@ def build_dm_tools(
         if not player_id:
             raise ValueError("公共事件不能提交玩家推理")
 
-        return _execute_idempotent(
+        return execute_current(
             state,
             "unlock_reasoning_rule",
             {"rule_id": rule_id, "reasoning": reasoning},
@@ -146,7 +146,6 @@ def build_dm_tools(
                 rule_id=rule_id,
                 reasoning=reasoning,
             ),
-            tool_executor=tool_executor,
         )
 
     return [

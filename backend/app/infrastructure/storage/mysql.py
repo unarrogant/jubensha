@@ -11,7 +11,9 @@ INDEX_DEFINITIONS: tuple[tuple[str, str, str], ...] = (
     ("room_snapshots", "idx_snapshots_updated_at", "updated_at"),
     ("room_snapshots", "idx_snapshots_status_updated", "room_status, updated_at"),
     ("room_snapshots", "idx_snapshots_script", "script_id, updated_at"),
+    ("room_snapshots", "idx_snapshots_script_status", "script_id, room_status"),
     ("room_archives", "idx_archives_archived_at", "archived_at"),
+    ("room_archives", "idx_archives_script_status", "script_id, room_status"),
 )
 
 SNAPSHOT_DDL = """
@@ -29,11 +31,15 @@ CREATE TABLE IF NOT EXISTS room_snapshots (
 # 已存在的表不会被 CREATE TABLE IF NOT EXISTS 改结构，缺的列在这里补。
 COLUMN_DEFINITIONS: tuple[tuple[str, str, str], ...] = (
     ("room_snapshots", "revision", "BIGINT NOT NULL DEFAULT 0"),
+    ("room_archives", "script_id", "VARCHAR(128) NULL"),
+    ("room_archives", "room_status", "VARCHAR(32) NULL"),
 )
 
 ARCHIVE_DDL = """
 CREATE TABLE IF NOT EXISTS room_archives (
     room_id VARCHAR(64) PRIMARY KEY,
+    script_id VARCHAR(128) NOT NULL,
+    room_status VARCHAR(32) NOT NULL,
     payload JSON NOT NULL,
     archive_reason VARCHAR(128) NOT NULL,
     archived_at DATETIME(6) NOT NULL
@@ -96,6 +102,27 @@ class MysqlRoomStore:
                     )
                 )
                 logger.info("mysql column added table=%s column=%s", table, column)
+
+            # Older archives stored these values only inside the JSON payload.
+            # Backfill once so status/script aggregates can use covering
+            # indexes without decoding every archived room in Python.
+            connection.execute(
+                self._text(
+                    """
+                    UPDATE room_archives
+                    SET script_id = COALESCE(
+                            script_id,
+                            JSON_UNQUOTE(JSON_EXTRACT(payload, '$.script_id'))
+                        ),
+                        room_status = COALESCE(
+                            room_status,
+                            JSON_UNQUOTE(JSON_EXTRACT(payload, '$.status')),
+                            'ended'
+                        )
+                    WHERE script_id IS NULL OR room_status IS NULL
+                    """
+                )
+            )
 
             for table, index, columns in INDEX_DEFINITIONS:
                 existing = connection.execute(
@@ -218,7 +245,7 @@ class MysqlRoomStore:
         status: str | None = None,
         limit: int = 200,
     ) -> list[dict[str, Any]]:
-        sql = "SELECT payload FROM room_snapshots"
+        sql = "SELECT payload, updated_at FROM room_snapshots"
         params: dict[str, Any] = {"limit": limit}
         if status:
             sql += " WHERE room_status = :status"
@@ -230,7 +257,13 @@ class MysqlRoomStore:
                 self._text(sql),
                 params,
             ).mappings().all()
-        return [self._decode(row["payload"]) for row in rows]
+        result = []
+        for row in rows:
+            room = self._decode(row["payload"])
+            room["_storage_updated_at"] = row["updated_at"].isoformat()
+            room["_archived"] = False
+            result.append(room)
+        return result
 
     def count_by_status(self) -> dict[str, int]:
         with self._engine.connect() as connection:
@@ -241,6 +274,17 @@ class MysqlRoomStore:
                 )
             ).mappings().all()
         return {row["room_status"]: row["total"] for row in rows}
+
+    def count_by_script_status(self) -> list[dict[str, Any]]:
+        with self._engine.connect() as connection:
+            rows = connection.execute(
+                self._text(
+                    "SELECT script_id, room_status, COUNT(*) AS total "
+                    "FROM room_snapshots "
+                    "GROUP BY script_id, room_status"
+                )
+            ).mappings().all()
+        return [dict(row) for row in rows]
 
     @staticmethod
     def _decode(payload: Any) -> dict[str, Any]:
@@ -263,10 +307,14 @@ class MysqlRoomStore:
                 self._text(
                     """
                     INSERT INTO room_archives
-                        (room_id, payload, archive_reason, archived_at)
+                        (room_id, script_id, room_status, payload,
+                         archive_reason, archived_at)
                     VALUES
-                        (:room_id, :payload, :archive_reason, :archived_at)
+                        (:room_id, :script_id, :room_status, :payload,
+                         :archive_reason, :archived_at)
                     ON DUPLICATE KEY UPDATE
+                        script_id = VALUES(script_id),
+                        room_status = VALUES(room_status),
                         payload = VALUES(payload),
                         archive_reason = VALUES(archive_reason),
                         archived_at = VALUES(archived_at)
@@ -274,6 +322,8 @@ class MysqlRoomStore:
                 ),
                 {
                     "room_id": room["id"],
+                    "script_id": room["script_id"],
+                    "room_status": room.get("status", "ended"),
                     "payload": payload,
                     "archive_reason": reason,
                     "archived_at": now,
@@ -297,12 +347,42 @@ class MysqlRoomStore:
         with self._engine.connect() as connection:
             rows = connection.execute(
                 self._text(
-                    "SELECT payload FROM room_archives "
+                    "SELECT payload, archived_at FROM room_archives "
                     "ORDER BY archived_at DESC LIMIT :limit"
                 ),
                 {"limit": limit},
             ).mappings().all()
-        return [self._decode(row["payload"]) for row in rows]
+        result = []
+        for row in rows:
+            room = self._decode(row["payload"])
+            room["_storage_updated_at"] = row["archived_at"].isoformat()
+            room["_archived"] = True
+            result.append(room)
+        return result
+
+    def count_archives_by_status(self) -> dict[str, int]:
+        with self._engine.connect() as connection:
+            rows = connection.execute(
+                self._text(
+                    "SELECT room_status, COUNT(*) AS total "
+                    "FROM room_archives GROUP BY room_status"
+                )
+            ).mappings().all()
+        return {
+            (row["room_status"] or "ended"): row["total"]
+            for row in rows
+        }
+
+    def count_archives_by_script_status(self) -> list[dict[str, Any]]:
+        with self._engine.connect() as connection:
+            rows = connection.execute(
+                self._text(
+                    "SELECT script_id, room_status, COUNT(*) AS total "
+                    "FROM room_archives "
+                    "GROUP BY script_id, room_status"
+                )
+            ).mappings().all()
+        return [dict(row) for row in rows if row.get("script_id")]
 
     def delete_archive(self, room_id: str) -> None:
         with self._engine.begin() as connection:

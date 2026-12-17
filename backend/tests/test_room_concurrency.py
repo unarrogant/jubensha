@@ -7,6 +7,7 @@
 import json
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 
 import pytest
 from redis import WatchError
@@ -17,6 +18,7 @@ from app.config import get_storage_config
 from app.infrastructure.repositories.room import RoomRepository
 from app.infrastructure.storage.mysql import MysqlRoomStore
 from app.infrastructure.storage.redis import RedisRoomStore, RoomUpdateConflict
+from app.services.reasoning_service import ReasoningService
 
 ROOM_KEY = "script-kill:room:RACE"
 
@@ -42,14 +44,37 @@ class FakePipeline:
         self._buffered = []
 
     def set(self, key, value):
-        self._buffered.append((key, value))
+        self._buffered.append(("set", key, value))
+
+    def delete(self, key):
+        self._buffered.append(("delete", key))
+
+    def zadd(self, key, mapping):
+        self._buffered.append(("zadd", key, dict(mapping)))
+
+    def zrem(self, key, *members):
+        self._buffered.append(("zrem", key, tuple(members)))
 
     def execute(self):
         self.executes += 1
         if self.executes <= self._conflicts:
             self._compete(self._data, self._key)
             raise WatchError("simulated competing writer")
-        self._data.update(self._buffered)
+        for operation in self._buffered:
+            if operation[0] == "set":
+                _, key, value = operation
+                self._data[key] = value
+            elif operation[0] == "delete":
+                _, key = operation
+                self._data.pop(key, None)
+            elif operation[0] == "zadd":
+                _, key, mapping = operation
+                self._data.setdefault(key, {}).update(mapping)
+            elif operation[0] == "zrem":
+                _, key, members = operation
+                zset = self._data.setdefault(key, {})
+                for member in members:
+                    zset.pop(member, None)
         return [True] * len(self._buffered)
 
     def reset(self):
@@ -66,9 +91,37 @@ class FakeClient:
     def __init__(self, data, conflicts, compete):
         self.data = data
         self.pipe = FakePipeline(data, conflicts, compete)
+        self.expirations = {}
 
-    def pipeline(self):
+    def pipeline(self, transaction=True):
         return self.pipe
+
+    def get(self, key):
+        return self.data.get(key)
+
+    def set(self, key, value, ex=None):
+        self.data[key] = value
+        if ex is not None:
+            self.expirations[key] = ex
+
+    def delete(self, key):
+        self.data.pop(key, None)
+
+    def mget(self, keys):
+        return [self.data.get(key) for key in keys]
+
+    def zrevrange(self, key, start, end):
+        members = sorted(
+            self.data.get(key, {}).items(),
+            key=lambda item: (item[1], item[0]),
+            reverse=True,
+        )
+        return [member for member, _ in members[start:end + 1]]
+
+    def zrem(self, key, *members):
+        zset = self.data.setdefault(key, {})
+        for member in members:
+            zset.pop(member, None)
 
 
 def make_store(room, *, conflicts=0, compete=None):
@@ -171,6 +224,41 @@ def test_every_commit_bumps_the_revision():
     assert json.loads(data[ROOM_KEY])["revision"] == 2
 
 
+def test_lobby_index_and_cache_change_with_joinability():
+    store, data = make_store(waiting_room())
+    data[RedisRoomStore.LOBBY_CACHE_KEY] = "cached"
+
+    # A private runtime field does not change the public lobby projection.
+    store.update("RACE", lambda room: room.update(dm_status="ready"))
+    assert data[RedisRoomStore.WAITING_INDEX_KEY] == {"RACE": 0.0}
+    assert data[RedisRoomStore.LOBBY_CACHE_KEY] == "cached"
+
+    # Taking the last seat removes the room and invalidates the short cache in
+    # the same transaction as the room snapshot update.
+    store.update("RACE", take_seat)
+    assert data[RedisRoomStore.WAITING_INDEX_KEY] == {}
+    assert RedisRoomStore.LOBBY_CACHE_KEY not in data
+
+
+def test_lobby_index_reads_only_members_and_caches_for_two_seconds():
+    room = waiting_room()
+    room["created_at"] = "2026-01-01T00:00:00+00:00"
+    store, data = make_store(room)
+    data[RedisRoomStore.WAITING_INDEX_KEY] = {
+        "RACE": RedisRoomStore._lobby_score(room),
+        "MISSING": RedisRoomStore._lobby_score(room) + 1,
+    }
+
+    result = store.list_waiting_indexed()
+    assert [item["id"] for item in result] == ["RACE"]
+    assert "MISSING" not in data[RedisRoomStore.WAITING_INDEX_KEY]
+
+    projection = [{"id": "RACE", "player_count": 4}]
+    store.set_lobby_cache(projection)
+    assert store.get_lobby_cache() == projection
+    assert store._client.expirations[RedisRoomStore.LOBBY_CACHE_KEY] == 2
+
+
 def race(workers, call):
     """Start every worker at the same instant to maximise contention."""
     barrier = threading.Barrier(workers)
@@ -214,6 +302,45 @@ STUB_BUNDLE = {
 class StubBundleLoader:
     def load(self, script_id, version):
         return STUB_BUNDLE
+
+
+@pytest.mark.parametrize("action, winner, succeeds", [
+    ("search", "P0", False), ("search", "P1", False),
+    ("reason", "P0", False), ("reason", "P1", True),
+])
+def test_clue_claim_rechecks_ownership_after_concurrent_write(action, winner, succeeds):
+    room = {
+        **waiting_room(), "status": "playing", "game": {"stage_id": "investigation"},
+        "script_id": "demo", "script_version": 1,
+    }
+
+    def competing_claim(data, key):
+        fresh = json.loads(data[key])
+        player = next(p for p in fresh["players"] if p["id"] == winner)
+        player["clue_ids"] = ["clue_race"]
+        if action == "search":
+            fresh["investigation"] = {
+                "discovered_clue_ids": ["clue_race"], "inspected_object_ids": {winner: ["obj_letter"]},
+            }
+        else:
+            player["triggered_rule_ids"] = ["rule_race"]
+        data[key] = json.dumps(fresh)
+
+    store, _ = make_store(room, conflicts=1, compete=competing_claim)
+    repo = SimpleNamespace(get=store.get, mutate=store.update)
+    if action == "search":
+        result = InvestigationService(repo, StubBundleLoader()).inspect_object("RACE", "P0", "study", "信件")
+        assert result["clue_id"] is None and result["already_discovered"]
+    else:
+        rule = {"id": "rule_race", "allowed_stages": ["investigation"], "unlock_clues": ["clue_race"]}
+        loader = SimpleNamespace(load=lambda *_: {**STUB_BUNDLE, "unlock_rules": [rule]})
+        result = ReasoningService(repo, loader).unlock_rule("RACE", "P0", "rule_race", "推理")
+        assert result["status"] == ("success" if succeeds else "already_triggered")
+        assert result["clue_ids"] == (["clue_race"] if succeeds else [])
+    final = store.get("RACE")
+    owners = [p["id"] for p in final["players"] for _ in p.get("clue_ids", [])]
+    assert owners == (["P0", "P1"] if succeeds else [winner])
+    assert not final.get("public_clue_ids")
 
 
 @pytest.fixture
@@ -326,9 +453,8 @@ def test_twenty_four_players_search_the_same_clue_once(room_factory):
 
     final = repository.get(room["id"])
     assert final["investigation"]["discovered_clue_ids"] == ["clue_race"]
-    assert final["public_clue_ids"] == ["clue_race"]
-    for player in final["players"]:
-        assert player["clue_ids"] == ["clue_race"]
+    assert not final.get("public_clue_ids")
+    assert [p["clue_ids"] for p in final["players"] if p["clue_ids"]] == [["clue_race"]]
 
 
 def test_repeated_vote_submits_count_once(room_factory):

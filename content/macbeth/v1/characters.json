@@ -4,7 +4,7 @@
     "name": "Macbeth",
     "tagline": "The Hero Devoured by His Own Ambition",
     "avatar": "assets/characters/Macbeth.jpg",
-    "public_profile": "The real murderer who killed King Duncan with his own hands.",
+    "public_profile": "A Scottish general and the host of King Duncan’s visit to the castle.",
     "case_background": "King Duncan of Scotland has died mysteriously in the castle of Macbeth—the general he trusted most. Was it sudden illness, or murder? On the night before Macbeth's coronation, five people who hold the fate of the kingdom gather together. You must find the truth, and decide who will wear the crown.",
     "case_details": [
       {"label": "Victim", "value": "King Duncan"},
@@ -57,7 +57,7 @@
     "name": "Lady Macbeth",
     "tagline": "The Ambitious Woman Behind the Dagger",
     "avatar": "assets/characters/LadyMacbeth.jpg",
-    "public_profile": "The accomplice in the murder of King Duncan.",
+    "public_profile": "Macbeth’s wife and the hostess of the royal banquet.",
     "case_background": "King Duncan of Scotland has died mysteriously in the castle of Macbeth—the general he trusted most. Was it sudden illness, or murder? On the night before Macbeth's coronation, five people who hold the fate of the kingdom gather together. You must find the truth, and decide who will wear the crown.",
     "case_details": [
       {"label": "Victim", "value": "King Duncan"},

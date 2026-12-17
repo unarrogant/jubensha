@@ -4,17 +4,14 @@ import secrets
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 
-from fastapi import APIRouter, Header, HTTPException
+from fastapi import APIRouter, Header, HTTPException, Query
 from fastapi.responses import JSONResponse, Response
 import json
 from pydantic import BaseModel, Field
 
-from app.api.routes.rooms import (
-    cancel_empty_room_cleanup,
-    connection_manager,
-    game_orchestrator_service,
-    room_repository,
-)
+from app.api.room.lifecycle import cancel_empty_room_cleanup
+from app.api.room.runtime import game_orchestrator_service, room_repository
+from app.infrastructure.realtime.manager import connection_manager
 
 router = APIRouter()
 _sessions: dict[str, datetime] = {}
@@ -227,14 +224,22 @@ async def admin_login(data: AdminLogin):
 
 
 @router.get("/rooms")
-async def admin_rooms(authorization: str | None = Header(default=None)):
+async def admin_rooms(
+    status: str | None = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=200),
+    authorization: str | None = Header(default=None),
+):
     _require_admin(authorization)
-    rooms = room_repository._list_rooms()
-    active_ids = {room.get("id") for room in rooms}
-    for archived_room in room_repository.list_archived():
-        if archived_room.get("id") not in active_ids:
-            rooms.append(archived_room)
-    return [
+    normalized_status = None if status in {None, "", "all"} else status
+    try:
+        rooms = room_repository.list_admin_rooms(
+            status=normalized_status,
+            limit=limit,
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+
+    items = [
         {
             "id": room["id"],
             "script_id": room.get("script_id"),
@@ -244,12 +249,24 @@ async def admin_rooms(authorization: str | None = Header(default=None)):
             "required_players": room.get("required_players", 0),
             "stage_id": room.get("game", {}).get("stage_id"),
             "created_at": room.get("created_at"),
-            "updated_at": room.get("game", {}).get("stage_started_at"),
+            "updated_at": room.get("_storage_updated_at"),
             "end_reason": room.get("end_reason"),
-            "archived": bool(room.get("end_reason")),
+            "archived": bool(room.get("_archived")),
         }
         for room in rooms
     ]
+    return {
+        "items": items,
+        "returned": len(items),
+        "limit": limit,
+        "status": normalized_status or "all",
+    }
+
+
+@router.get("/overview")
+async def admin_overview(authorization: str | None = Header(default=None)):
+    _require_admin(authorization)
+    return room_repository.admin_overview_counts()
 
 
 @router.get("/rooms/{room_id}")

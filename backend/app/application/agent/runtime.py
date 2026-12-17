@@ -25,8 +25,12 @@ class AgentRuntime:
             )
             result["_runtime_recovered"] = False
             return result
-        except Exception:
-            if not recover_on_error:
+        except Exception as error:
+            # A clean thread only helps malformed history. Never replay a provider failure.
+            if not recover_on_error or not any(
+                marker in str(error).lower()
+                for marker in ("invalid_chat_history", "tool_call_id", "matching toolmessage")
+            ):
                 raise
 
             # Keep the same request_id so any side-effecting tool remains

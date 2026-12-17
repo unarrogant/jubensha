@@ -66,6 +66,7 @@ class AgentRequest(BaseModel):
         max_length=100,
     )
     player_message: str = Field(default="", max_length=4000)
+    tool_deadline: float | None = None
     context: dict[str, Any] = Field(default_factory=dict)
     event_type: str = Field(default="", max_length=100)
     event_payload: dict[str, Any] = Field(default_factory=dict)

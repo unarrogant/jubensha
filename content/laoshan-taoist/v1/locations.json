@@ -85,7 +85,7 @@
         {
           "id": "paper_moon",
           "name": "paper moon",
-          "aliases": ["moon", "paper", "wine bowl"],
+          "aliases": ["moon", "paper"],
           "result": {"type": "clue", "clue_id": "clue_05", "message": "The glowing moon is ordinary paper the next morning; the effect depends on the master's focused intention and a concealed light source."}
         },
         {

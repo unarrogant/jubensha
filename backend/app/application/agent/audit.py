@@ -20,30 +20,30 @@ class AuditRecorder:
         question: str,
         result: DMAgentResult,
     ) -> None:
-        room = self.room_repository.get(room_id)
-        if room is None:
-            return
+        def update(room):
+            player = next(
+                (item for item in room.get("players", []) if item.get("id") == player_id),
+                {},
+            )
+            room.setdefault("agent_audit_log", []).append(
+                {
+                    "id": uuid4().hex,
+                    "created_at": datetime.now(timezone.utc).isoformat(),
+                    "player_id": player_id,
+                    "player_name": player.get("name"),
+                    "character_id": player.get("character_id"),
+                    "question": question,
+                    "answer": result.content,
+                    "visibility": result.visibility,
+                    "clue_ids": result.clue_ids,
+                    "tool_used": result.tool_used,
+                    "tool_name": result.tool_name,
+                    "tool_status": result.tool_status,
+                    "tool_data": result.tool_data,
+                }
+            )
 
-        player = next(
-            (item for item in room.get("players", []) if item.get("id") == player_id),
-            {},
-        )
-        room.setdefault("agent_audit_log", []).append({
-            "id": uuid4().hex,
-            "created_at": datetime.now(timezone.utc).isoformat(),
-            "player_id": player_id,
-            "player_name": player.get("name"),
-            "character_id": player.get("character_id"),
-            "question": question,
-            "answer": result.content,
-            "visibility": result.visibility,
-            "clue_ids": result.clue_ids,
-            "tool_used": result.tool_used,
-            "tool_name": result.tool_name,
-            "tool_status": result.tool_status,
-            "tool_data": result.tool_data,
-        })
-        self.room_repository.save(room_id)
+        self.room_repository.mutate(room_id, update)
         self.room_repository.record_event(
             room_id,
             "DM_RESPONSE",
@@ -100,10 +100,6 @@ class AuditRecorder:
         output_tokens: int = 0,
     ) -> None:
         """Persist operational metadata without duplicating LangGraph messages."""
-        room = self.room_repository.get(room_id)
-        if room is None:
-            return
-
         run = {
             "run_id": run_id,
             "request_type": request_type,
@@ -117,8 +113,9 @@ class AuditRecorder:
             "output_tokens": max(0, output_tokens),
             "created_at": datetime.now(timezone.utc).isoformat(),
         }
-        room.setdefault("agent_runs", []).append(run)
-        self.room_repository.save(room_id)
+        self.room_repository.mutate(
+            room_id, lambda room: room.setdefault("agent_runs", []).append(run)
+        )
         self.room_repository.record_event(
             room_id,
             "AGENT_RUN",

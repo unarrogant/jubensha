@@ -8,8 +8,8 @@ class FakeRoomRepository:
     def get(self, room_id):
         return self.room if room_id == "ROOM-1" else None
 
-    def save(self, room_id):
-        return self.room
+    def mutate(self, room_id, update):
+        return self.room, update(self.room)
 
 
 def test_metrics_aggregate_latency_tools_recovery_and_tokens():

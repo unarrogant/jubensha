@@ -1,6 +1,6 @@
 import { computed, ref } from "vue";
 import { defineStore } from "pinia";
-import { getMyClues } from "../services/api";
+import { getClueImage, getMyClues } from "../services/api";
 
 // 线索墙：后端判定我确实发现线索后，才把 clue_ids 随消息推送下来，
 // 这里按“进入我墙里的顺序”倒序展示，最新的一条始终在最上面。
@@ -8,6 +8,8 @@ export const useClueStore = defineStore("clues", () => {
   const clues = ref([]);
   const discoveryOrder = ref([]);
   const newIds = ref([]);
+  const imageUrls = ref({});
+  let revision = 0;
   let seeded = false;
   let highlightTimer = null;
 
@@ -23,14 +25,30 @@ export const useClueStore = defineStore("clues", () => {
   const clueTitle = (clue) => clue?.title_zh || clue?.title || "";
   const clueBody = (clue) => clue?.content_zh || clue?.content || "";
 
-  async function refresh(roomId, playerId, revealedIds = []) {
+  async function loadImage(roomId, playerId, clueId, urls) {
+    try {
+      const image = await getClueImage(roomId, playerId, clueId);
+      if (image && urls === imageUrls.value && !urls[clueId]) {
+        urls[clueId] = URL.createObjectURL(image);
+      }
+    } catch {
+      // 图片加载失败时仍可阅读线索正文。
+    }
+  }
+
+  async function refresh(roomId, playerId) {
+    const request = ++revision;
     const next = await getMyClues(roomId, playerId);
+    if (request !== revision) return [];
+    return applyClues(roomId, playerId, next);
+  }
+
+  function applyClues(roomId, playerId, next) {
+    revision++;
     const known = new Set(clues.value.map((clue) => clue.id));
     const added = next.filter((clue) => !known.has(clue.id)).map((clue) => clue.id);
-    const missing = revealedIds.filter(
-      (clueId) => !known.has(clueId) && !added.includes(clueId),
-    );
     clues.value = next;
+    for (const id of added) void loadImage(roomId, playerId, id, imageUrls.value);
 
     // 首次读取只建立顺序，不让旧线索集体高亮。
     if (!seeded) {
@@ -39,19 +57,21 @@ export const useClueStore = defineStore("clues", () => {
       return [];
     }
 
-    const fresh = [...added, ...missing];
-    if (fresh.length) {
-      discoveryOrder.value = [...discoveryOrder.value, ...fresh];
-      newIds.value = [...fresh];
+    if (added.length) {
+      discoveryOrder.value = [...discoveryOrder.value, ...added];
+      newIds.value = added;
       if (highlightTimer) window.clearTimeout(highlightTimer);
       highlightTimer = window.setTimeout(() => {
         newIds.value = [];
       }, 6000);
     }
-    return fresh;
+    return added;
   }
 
   function reset() {
+    revision++;
+    for (const url of Object.values(imageUrls.value)) URL.revokeObjectURL(url);
+    imageUrls.value = {};
     clues.value = [];
     discoveryOrder.value = [];
     newIds.value = [];
@@ -61,7 +81,7 @@ export const useClueStore = defineStore("clues", () => {
   }
 
   return {
-    clues, wall, newIds, count,
-    clueOf, clueTitle, clueBody, refresh, reset,
+    clues, wall, newIds, count, imageUrls,
+    clueOf, clueTitle, clueBody, applyClues, refresh, reset,
   };
 });

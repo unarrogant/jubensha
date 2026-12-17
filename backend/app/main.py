@@ -1,11 +1,12 @@
 import logging
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from pathlib import Path
 from redis import Redis
 from app.api.router import api_router
+from app.api.room.lifecycle import room_cleanup_lifespan
 from app.config import get_rate_limit_config, get_storage_config
 from app.infrastructure.observability import (
     RequestContextMiddleware,
@@ -20,7 +21,8 @@ logger = logging.getLogger("app.main")
 
 app=FastAPI(
     title="幕间戏语",
-    version="0.1.0"
+    version="0.1.0",
+    lifespan=room_cleanup_lifespan,
 )
 
 
@@ -80,17 +82,30 @@ async def runtime_metrics():
     """Latency histograms per route plus internal storage timings."""
     return metrics.snapshot()
 
+class PublicImages(StaticFiles):
+    """Keep script data and private clue cards out of the public asset routes."""
+
+    async def get_response(self, path, scope):
+        image = Path(path)
+        if (
+            image.suffix.lower() not in {".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg"}
+            or image.name.lower().startswith("clue")
+        ):
+            raise HTTPException(status_code=404)
+        return await super().get_response(path, scope)
+
+
 app.mount(
     "/content",
-    StaticFiles(directory=CONTENT_ROOT),
+    PublicImages(directory=CONTENT_ROOT),
     name="content",
 )
 
-# 复用项目根目录 public/img 中已有的角色、主持人和线索卡图片。
+# 线索卡图片由房间接口按玩家归属单独提供。
 PUBLIC_IMAGE_ROOT = Path(__file__).resolve().parents[2] / "public" / "img"
 if PUBLIC_IMAGE_ROOT.is_dir():
     app.mount(
         "/img",
-        StaticFiles(directory=PUBLIC_IMAGE_ROOT),
+        PublicImages(directory=PUBLIC_IMAGE_ROOT),
         name="public-images",
     )

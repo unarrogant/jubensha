@@ -5,6 +5,8 @@ from datetime import datetime, timezone
 from app.application.agent.service import DMAgentService
 from app.application.messaging.dm import DMService
 from app.application.game.service import GameService
+from app.application.game.stage_poll import public_poll
+from app.schemas.clue import CluePublic
 from app.interfaces.ports import (
     EventPublisherPort,
     RoomExecutionLockPort,
@@ -14,6 +16,20 @@ from app.interfaces.ports import (
 
 
 logger = logging.getLogger(__name__)
+ANNOUNCEMENT_TIMEOUT = 18
+
+
+def fallback_announcement(state: dict) -> str:
+    stage = state.get("stage_id")
+    if stage == "ending":
+        ending = state.get("ending") or {}
+        return ending.get("narrative") or "本局已结束，请查看复盘中的票数、真相和角色结局。"
+    return {
+        "intro": "自我介绍阶段开始。请依次介绍公开身份，把角色秘密留给自己。",
+        "investigation": "搜证阶段开始。请选择地点和物品搜查，也可以向主持人提交推理。",
+        "discussion": "讨论阶段开始。请对照线索和时间线，交流各自的推理。",
+        "voting": "最终投票已开放。请根据证据作出选择，每人只能投一次。",
+    }.get(stage, state.get("stage_description") or "请查看当前阶段的任务。")
 
 
 class GameOrchestratorService:
@@ -35,16 +51,18 @@ class GameOrchestratorService:
         self.connection_manager = connection_manager
         self.execution_lock = execution_lock
         self.tasks: dict[str, asyncio.Task] = {}
+        self.timer_changes: dict[str, asyncio.Event] = {}
         self.announcement_tasks: set[asyncio.Task] = set()
         self.announcement_locks: dict[str, asyncio.Lock] = {}
 
-    def start(self, room_id: str) -> None:
+    def start(self, room_id: str, *, announce_start: bool = True) -> None:
         previous_task = self.tasks.get(room_id)
         if previous_task and not previous_task.done():
             previous_task.cancel()
 
+        changed = self.timer_changes[room_id] = asyncio.Event()
         task = asyncio.create_task(
-            self._run_room(room_id),
+            self._run_room(room_id, changed, announce_start),
             name=f"game-orchestrator:{room_id}",
         )
         self.tasks[room_id] = task
@@ -55,7 +73,15 @@ class GameOrchestratorService:
             )
         )
 
+    def timer_changed(self, room_id: str) -> None:
+        task = self.tasks.get(room_id)
+        if task and not task.done():
+            self.timer_changes[room_id].set()
+        else:
+            self.start(room_id, announce_start=False)
+
     def stop(self, room_id: str) -> None:
+        self.timer_changes.pop(room_id, None)
         task = self.tasks.pop(room_id, None)
         if task and not task.done():
             task.cancel()
@@ -70,6 +96,7 @@ class GameOrchestratorService:
     def _forget_task(self, room_id: str, task: asyncio.Task) -> None:
         if self.tasks.get(room_id) is task:
             self.tasks.pop(room_id, None)
+            self.timer_changes.pop(room_id, None)
 
     def _queue_announcement(self, room_id: str, event_type: str) -> None:
         task = asyncio.create_task(
@@ -132,6 +159,7 @@ class GameOrchestratorService:
                     event={
                         "type": "PUBLIC_MESSAGE",
                         "message": message,
+                        "clue": CluePublic.model_validate({**clue, "visibility": "public"}).model_dump(),
                     },
                 )
                 self.room_repository.record_event(
@@ -177,54 +205,44 @@ class GameOrchestratorService:
             state = self.game_service.get_public_state(room_id)
             stage_id = state.get("stage_id")
 
+            fallback = False
             try:
-                result = None
-                last_error = None
-                for attempt in range(2):
-                    try:
-                        result = await asyncio.to_thread(
-                            self.dm_agent_service.handle_public_event,
-                            room_id=room_id,
-                            event_type=event_type,
-                            event_payload=state,
-                        )
-                        break
-                    except Exception as error:
-                        last_error = error
-                        if attempt == 0:
-                            await asyncio.sleep(0.2)
-                if result is None:
-                    raise last_error or RuntimeError("AI 主持词生成失败")
+                result = await asyncio.wait_for(asyncio.to_thread(
+                    self.dm_agent_service.handle_public_event,
+                    room_id=room_id, event_type=event_type, event_payload=state,
+                ), timeout=ANNOUNCEMENT_TIMEOUT)
                 content = result.content.strip()
                 if not content:
-                    raise ValueError("AI 主持人返回了空的阶段主持词")
+                    raise ValueError("empty stage announcement")
             except Exception:
-                logger.exception(
-                    "Failed to generate %s announcement for room %s",
-                    event_type,
-                    room_id,
-                )
-                # 主持词必须由 AI 生成；失败时不伪造固定主持词。
-                return
+                logger.exception("Using stage instructions for room %s, stage %s", room_id, stage_id)
+                content = fallback_announcement(state)
+                fallback = True
 
             current_room = self.room_repository.get(room_id)
             if (
                 current_room is None
                 or current_room.get("status") != "playing"
                 or current_room.get("game", {}).get("stage_id") != stage_id
+                or current_room["game"].get("stage_started_at") != state.get("stage_started_at")
             ):
                 return
 
             if stage_id == "voting":
-                # 先持久化投票状态，再发送主持词，避免前端收到主持词后
-                # 立即同步时仍读到 vote_open=false，从而隐藏投票面板。
-                current_room.setdefault("game", {})["vote_open"] = True
-                self.room_repository.save(room_id)
+                def open_vote(fresh):
+                    game = fresh.get("game", {})
+                    if game.get("stage_started_at") != state.get("stage_started_at") or game.get("stage_id") != "voting":
+                        return False
+                    game["vote_open"] = True
+                    return True
+                updated = self.room_repository.mutate(room_id, open_vote)
+                if not updated or not updated[1]:
+                    return
 
             self.room_repository.record_event(
                 room_id,
                 "STAGE_ANNOUNCEMENT",
-                payload={"stage_id": stage_id, "event_type": event_type},
+                payload={"stage_id": stage_id, "event_type": event_type, "fallback": fallback},
                 visibility="public",
             )
 
@@ -258,11 +276,13 @@ class GameOrchestratorService:
             },
         )
 
-    async def _run_room(self, room_id: str) -> None:
+    async def _run_room(self, room_id: str, changed: asyncio.Event, announce_start: bool) -> None:
         try:
-            self._queue_announcement(room_id, "game_started")
+            if announce_start:
+                self._queue_announcement(room_id, "game_started")
 
             while True:
+                changed.clear()
                 room = self.room_repository.get(room_id)
                 if room is None or room.get("status") != "playing":
                     return
@@ -275,11 +295,24 @@ class GameOrchestratorService:
                     return
 
                 deadline = datetime.fromisoformat(deadline_text)
-                wait_seconds = max(
-                    0,
-                    (deadline - datetime.now(timezone.utc)).total_seconds(),
-                )
-                await asyncio.sleep(wait_seconds)
+                now = datetime.now(timezone.utc)
+                poll = public_poll(room, now)
+                wake_at = deadline
+                if poll and poll["status"] == "open":
+                    wake_at = min(deadline, datetime.fromisoformat(poll["expires_at"]))
+                if wake_at > now:
+                    try:
+                        await asyncio.wait_for(changed.wait(), timeout=(wake_at - now).total_seconds())
+                        continue
+                    except asyncio.TimeoutError:
+                        if wake_at < deadline:
+                            state = self.game_service.get_public_state(room_id)
+                            current = state.get("stage_poll") or {}
+                            if current.get("id") == poll["id"] and current.get("status") == "expired":
+                                await self.connection_manager.broadcast_room(
+                                    room_id=room_id, event={"type": "STAGE_POLL_UPDATED", "game": state},
+                                )
+                            continue
 
                 lock_token = await asyncio.to_thread(
                     self.execution_lock.acquire,

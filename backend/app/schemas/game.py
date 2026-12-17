@@ -1,9 +1,20 @@
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
 
+class StagePollCommand(BaseModel):
+    action: Literal["extend", "advance", "agree", "disagree"]
+    player_id: str = Field(min_length=1)
+    token: str = Field(min_length=1, repr=False)
+    stage_started_at: str = Field(min_length=1)
+    poll_id: str | None = None
+
+
 class GameStatePublic(BaseModel):
+    server_time: str | None = None
+    revision: int = 0
+    stage_poll: dict[str, Any] | None = None
     room_id: str
     room_status: str
     stage_id: str | None = None
