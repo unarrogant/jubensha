@@ -1,12 +1,12 @@
 FROM python:3.11-slim
-ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 
 # Keep the same repository layout used by the application.  ScriptLoader and
 # the public-image mount resolve the project root from __file__.
 WORKDIR /workspace/backend
 COPY backend/requirements.txt /workspace/backend/requirements.txt
-RUN pip install \
-    --no-cache-dir \
+RUN --mount=type=cache,target=/root/.cache/pip \
+    pip install \
     --timeout 120 \
     --retries 5 \
     --index-url https://mirrors.aliyun.com/pypi/simple \
